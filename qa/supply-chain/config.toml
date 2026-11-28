@@ -1,8 +1,13 @@
 # cargo-vet config file
 #
 # The imports are the ones zakura-core/zakura uses (main cb148173), plus Zakura's own audits.
-# There are no exemptions and no policy entries: crates without an imported audit fail
-# `cargo vet check` until an audit, an exemption or a dependency change is decided.
+#
+# Exemptions follow the maintainer's decision on PR 1 (2026-11-28):
+# - zakura-address and zakura-protocol 5.4.0: copied verbatim from Zakura's
+#   qa/supply-chain/config.toml, which is the same at cb148173 and ea3cc765.
+# - qrcode 0.13.0: simulation only; it needs a real audit before real payments.
+# zakura-zip321 5.4.0 is not exempted. It is covered by an audit in audits.toml instead,
+# attributed to the maintainer's dependency review. There are no policy or trust entries.
 
 [cargo-vet]
 version = "0.10"
@@ -33,3 +38,18 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 
 [imports.zcashd]
 url = "https://raw.githubusercontent.com/zcash/zcash/master/qa/supply-chain/audits.toml"
+
+[[exemptions.qrcode]]
+version = "0.13.0"
+criteria = "safe-to-deploy"
+notes = "Simulation only: paid-services-sidecar uses qrcode only to draw the payment request as a terminal QR code. This exemption is not an audit. qrcode needs a real audit, or a newer audited version, before the sidecar takes real payments, because the QR code is what the wallet pays."
+
+[[exemptions.zakura-address]]
+version = "5.4.0"
+criteria = "safe-to-deploy"
+notes = "Common v5.4.0 release (zakura-address 5.4.0); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+
+[[exemptions.zakura-protocol]]
+version = "5.4.0"
+criteria = "safe-to-deploy"
+notes = "Common v5.4.0 release (zakura-protocol 5.4.0); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."

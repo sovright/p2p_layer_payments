@@ -217,7 +217,7 @@ Two dependencies are not in Zakura's tree:
 - `zakura-zip321` 5.4.0, Zakura's own fork of the ZIP 321 parser from zakura-core/common. It is built on the same forked address crates.
 - `qrcode` 0.13, without default features, for the terminal QR code.
 
-`serde` and `thiserror` are locked to the versions in Zakura's `Cargo.lock`, so the tree has a single `syn`.
+Every other crates.io dependency is locked to the exact version in Zakura's `Cargo.lock` (main `ea3cc765`). That also keeps the tree to a single `syn`.
 
 The loopback JSON-RPC client and the mock server use `std`; there is no async runtime or HTTP framework.
 
@@ -233,9 +233,15 @@ Tests write only under `target/tmp`, each in a new directory, and delete nothing
 
 The CI workflow (`.github/workflows/ci.yml`) runs fmt, clippy, the workspace tests, an MSRV check and the supply-chain checks:
 - **cargo-deny:** `cargo deny --workspace check bans licenses sources`, with Zakura's policy in `deny.toml`.
-- **cargo-vet:** `cargo vet check --store-path ./qa/supply-chain/`. It imports the same audits as Zakura, plus Zakura's own audits, with no exemptions.
+- **cargo-deny advisories:** `cargo deny --workspace check advisories`, as its own step, as in Zakura's CI. There are no advisory ignores.
+- **cargo-vet:** `cargo vet check --store-path ./qa/supply-chain/`. It imports the same audits as Zakura, plus Zakura's own audits.
 
-Neither supply-chain check has been run locally. A crate without an imported audit fails `cargo vet` until an audit, an exemption or a dependency change is decided. For `qrcode`, the only imported audit is Google's, for version 0.13.0 with the criteria `safe-to-run` and `does-not-implement-crypto`. Neither Zakura's audits nor its other imports cover it.
+The cargo-vet exemptions follow the maintainer's decision on PR 1. There are no trust entries.
+- **`zakura-address` and `zakura-protocol` 5.4.0:** Zakura's own exemptions, copied verbatim. Zakura records both as pending direct review, not as audits.
+- **`qrcode` 0.13.0:** exempted for the simulation only. The only imported audit is Google's, at `safe-to-run`. `qrcode` needs a real audit, or a newer audited version, before the sidecar takes real payments, because the QR code is what the wallet pays.
+- **`zakura-zip321` 5.4.0:** covered by an audit in `qa/supply-chain/audits.toml`, not an exemption. The audit is attributed to the maintainer's dependency review on PR 1, with the maintainer's agreement. Its `src/lib.rs` is byte-for-byte `zip321` 0.9.0 from ECC; only the manifest differs. The audit rests on that source equality. It is not a line-by-line security review, and the zcash audit set's trust in the upstream publishers is not an independent audit of `zip321` 0.9.0.
+
+The supply-chain checks have not been run locally; CI runs them.
 
 ### License
 
