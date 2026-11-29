@@ -3,12 +3,29 @@
 # Copied: the license allow-list, the ban on duplicate versions, the openssl ban and the
 # source policy. Left out: Zakura's own advisory ignores, license clarifications and
 # duplicate-version skips. Those name crates of Zakura's tree, and none was added here.
+# One advisory ignore of this repository's own is listed under [advisories], with its reason.
 # The CI job runs `cargo deny --workspace check bans licenses sources`, as Zakura does.
 
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+# Each ignore names one advisory, says why it does not apply to this repository's builds and
+# says when to remove it.
+ignore = [
+    # RUSTSEC-2026-0620: a scalar multiplication bug in curve25519-dalek's AVX-512 backend.
+    # curve25519-dalek 4.1.3 reaches this tree only through ed25519-zebra 4.2.0. In 4.0.0 to
+    # 4.1.3 the affected AVX-512 (IFMA) backend is compiled only by a nightly rustc (its
+    # build.rs sets `cfg(nightly)`), then picked at runtime on CPUs with avx512ifma and
+    # avx512vl. Every CI build here uses stable or the 1.97 MSRV, with no rust-toolchain file,
+    # no RUSTFLAGS and no `curve25519_dalek_backend` cfg.
+    # No compatible fix exists yet: the only fixed release is curve25519-dalek 5.1.0, while
+    # ed25519-zebra 4.2.0 requires < 4.2 and ed25519-zebra 5.0.0 requires < 5.1.
+    # The maintainer accepted this as a documented exception on 2026-11-29.
+    # Re-evaluate if a build adopts a nightly toolchain, a `curve25519_dalek_backend` cfg or
+    # AVX-512 target features, or if the advisory changes. Remove this entry once the
+    # dependency chain moves to a compatible release with the fix.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 confidence-threshold = 0.8
