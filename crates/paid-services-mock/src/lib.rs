@@ -4,7 +4,8 @@
 //! authentication. They are proposals, not Zakura RPCs. Its client identity is a configured
 //! value standing in for the TLS-proven NodeId of a real P2P session, so a `NotFound` for
 //! another NodeId tests this mock contract only, not real P2P authentication. A mock
-//! `setgrant` install does not show that a node consumes a stream.
+//! `setgrant` install does not show that a node consumes a stream, and a mock
+//! `redeemgrant` answers with fixed test data.
 //!
 //! Heights, prices, confirmation counts and margins here are test data, not proposals.
 //! Mock destinations are synthetic testnet addresses whose Orchard receiver deliberately holds
@@ -22,6 +23,7 @@ use serde_json::{json, Value};
 use zcash_address::unified::{self, Encoding as _};
 
 use paid_services_relay::{RelayParams, SERVICE_KIND as RELAY};
+use paid_services_testdata::{self as testdata, SERVICE_KIND as TEST_DATA};
 use paid_services_types::codec::{
     self, Entitlement, Grant, Invoice, Network, SigningKey, Terms, VerificationKey, GRANT_DOMAIN,
     INVOICE_DOMAIN, SIGNATURE_LEN,
@@ -76,6 +78,17 @@ impl MockOffer {
             .encode(),
         }
     }
+
+    /// A one-shot offer of the mock test-data service (test data).
+    pub fn test_data(offer_id: &str, price_zat: u64) -> Self {
+        MockOffer {
+            service_kind: TEST_DATA.into(),
+            offer_id: offer_id.into(),
+            price_zat,
+            terms: Terms::OneShot,
+            service_params: testdata::encode_params(),
+        }
+    }
 }
 
 /// Test data for the mock issuer.
@@ -103,6 +116,7 @@ impl Default for MockParams {
             offers: vec![
                 MockOffer::relay("relay-10", 25_000, 10),
                 MockOffer::relay("relay-20", 40_000, 20),
+                MockOffer::test_data("testdata-1", 5_000),
             ],
         }
     }
@@ -178,6 +192,9 @@ pub enum MockError {
     /// A signed object could not be encoded.
     #[error("encoding failed: {0}")]
     Encode(codec::CodecError),
+    /// The provider does not redeem this grant with `redeemgrant`.
+    #[error("InvalidGrant: {0}")]
+    InvalidGrant(String),
 }
 
 impl MockError {
@@ -187,6 +204,7 @@ impl MockError {
             MockError::UnknownPurchase | MockError::AlreadyPaid | MockError::Encode(_) => {
                 CODE_MOCK_CONTROL
             }
+            MockError::InvalidGrant(_) => CODE_INVALID_GRANT,
         }
     }
 
@@ -251,6 +269,10 @@ struct Record {
     invoice_bytes: Vec<u8>,
     payment: Option<Payment>,
     grant: Option<(Grant, Vec<u8>)>,
+    /// The output of the grant's first redemption with the provider.
+    redeemed: Option<Vec<u8>>,
+    /// How many times the provider counted a use of the grant.
+    uses: u32,
 }
 
 struct IssuerState {
@@ -445,6 +467,8 @@ impl MockIssuer {
             invoice_bytes: invoice_bytes.clone(),
             payment: None,
             grant: None,
+            redeemed: None,
+            uses: 0,
         });
         let i = s.records.len() - 1;
         s.by_request.insert((client, request_id), i);
@@ -513,6 +537,54 @@ impl MockIssuer {
             .iter()
             .find(|r| r.invoice.purchase_id == purchase_id)
             .and_then(|r| r.grant.as_ref().map(|(_, b)| b.clone()))
+    }
+
+    /// Redeems a one-shot test-data grant for `client`. The grant is the idempotency key: the
+    /// first redemption uses it up and records the output; the same grant again gets the same
+    /// output and uses nothing more. Grants of services redeemed on the user's node, and
+    /// grants that are not the one issued for their purchase and client, are refused.
+    pub fn redeem(
+        &self,
+        client: [u8; 32],
+        grant_bytes: &[u8],
+    ) -> Result<([u8; 16], Vec<u8>), MockError> {
+        let mut s = self.lock();
+        let key = codec::verification_key(codec::public_key_bytes(&s.key))
+            .map_err(|e| MockError::InvalidGrant(e.to_string()))?;
+        let grant = codec::verify_grant(grant_bytes, &key)
+            .map_err(|e| MockError::InvalidGrant(e.to_string()))?;
+        if grant.service_kind != TEST_DATA {
+            return Err(MockError::InvalidGrant(format!(
+                "{} grants are not redeemed with the provider",
+                grant.service_kind
+            )));
+        }
+        let r = s
+            .records
+            .iter_mut()
+            .find(|r| r.invoice.purchase_id == grant.purchase_id && r.client == client)
+            .ok_or_else(|| MockError::InvalidGrant("no such purchase for this client".into()))?;
+        if !matches!(&r.grant, Some((_, issued)) if issued.as_slice() == grant_bytes) {
+            return Err(MockError::InvalidGrant(
+                "not the grant issued for this purchase".into(),
+            ));
+        }
+        if let Some(output) = &r.redeemed {
+            return Ok((grant.grant_id, output.clone()));
+        }
+        let output = testdata::encode_output(&grant.grant_id, testdata::TEST_DATA);
+        r.redeemed = Some(output.clone());
+        r.uses += 1;
+        Ok((grant.grant_id, output))
+    }
+
+    /// How many times the provider counted a use of a purchase's grant. Test control only.
+    pub fn uses(&self, purchase_id: [u8; 16]) -> u32 {
+        self.lock()
+            .records
+            .iter()
+            .find(|r| r.invoice.purchase_id == purchase_id)
+            .map_or(0, |r| r.uses)
     }
 
     fn sign_raw(&self, domain: &[u8], body: &[u8]) -> Vec<u8> {
@@ -724,6 +796,19 @@ impl MockNode {
                 Ok(self.tamper_status(status))
             }
             rpc::INSTALL_GRANT => self.set_grant(&str_param("grant")?),
+            rpc::REDEEM_GRANT => {
+                let bytes = hex_bytes(&str_param("grant")?)
+                    .map_err(|e| (CODE_INVALID_GRANT, format!("InvalidGrant: {e}")))?;
+                let (grant_id, output) = self
+                    .issuer
+                    .redeem(node_id, &bytes)
+                    .map_err(|e| (e.code(), e.message()))?;
+                Ok(json!({
+                    "grant_id": hex::encode(grant_id),
+                    "output": hex::encode(output),
+                    "simulated": true
+                }))
+            }
             "mock_pay" | "mock_mine" | "mock_drop_next" | "mock_tamper"
                 if !self.lock().controls =>
             {

@@ -15,20 +15,22 @@ use paid_services_mock::{
     OTHER_CLIENT_NODE_ID, TEST_CLIENT_NODE_ID, TEST_PROVIDER_NODE_ID,
 };
 use paid_services_sidecar::bridge::{
-    Bridge, BridgeError, Config, CrashPoint, PaymentRequest, PurchaseView,
+    adapter_for, Bridge, BridgeError, Config, CrashPoint, PaymentRequest, PurchaseView,
 };
 use paid_services_sidecar::rpc::{RpcClient, RpcError};
 use paid_services_sidecar::state::{Stage, StateError};
-use paid_services_types::codec::{self, Invoice, Network, Terms};
+use paid_services_types::codec::{self, Entitlement, Grant, Invoice, Network, Terms};
 use paid_services_types::contract;
 use paid_services_types::expiry::LIBRUSTZCASH_DEFAULT;
 use paid_services_types::rpc;
-use paid_services_types::{hex_array, uri};
+use paid_services_types::{hex_array, hex_bytes, uri};
 
 const BIN: &str = env!("CARGO_BIN_EXE_paid-services-sidecar");
 const COOKIE: &str = "__cookie__:flow-test-cookie";
 const KIND: &str = paid_services_relay::SERVICE_KIND;
 const OFFER: &str = "relay-10";
+const ONE_SHOT: &str = paid_services_testdata::SERVICE_KIND;
+const ONE_SHOT_OFFER: &str = "testdata-1";
 const OFFER_MARGIN: u32 = 10;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -1045,4 +1047,211 @@ fn the_relay_adapter_rejects_terms_it_does_not_sell() {
         other => panic!("{other}"),
     }
     assert_eq!(b.state().purchases[0].stage, Stage::Rejected);
+}
+
+fn grant_of(env: &Env, pid: [u8; 16]) -> Grant {
+    let key = codec::verification_key(env.issuer.public_key()).unwrap();
+    codec::verify_grant(&env.issuer.grant_bytes(pid).unwrap(), &key).unwrap()
+}
+
+/// The output the mock provider gives for a purchase's one-shot grant.
+fn expected_output(env: &Env, pid: [u8; 16]) -> String {
+    hex::encode(paid_services_testdata::encode_output(
+        &grant_of(env, pid).grant_id,
+        paid_services_testdata::TEST_DATA,
+    ))
+}
+
+#[test]
+fn a_one_shot_purchase_uses_the_same_core_and_is_redeemed_with_the_provider() {
+    let env = env("one-shot");
+    let mut b = open(&env);
+    let v = b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap();
+    assert_eq!(v.stage, Stage::Invoiced);
+    // The same signed invoice, checks and payment request as the relay stream.
+    let (request, _) = offered(&v);
+    let pid = pid_of(&v);
+    assert_eq!(invoice_of(&env, pid).terms, Terms::OneShot);
+    assert!(zip321::TransactionRequest::from_uri(&request).is_ok());
+
+    pay_and_confirm(&env, pid);
+    let v = b.status(None).unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Redeemed);
+    assert_eq!(v.entitlement, Some(Entitlement::OneShot));
+    assert_eq!(
+        v.output.as_deref(),
+        Some(expected_output(&env, pid).as_str())
+    );
+    assert_eq!(env.issuer.uses(pid), 1);
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 1);
+    // Not handled like a relay grant: nothing is installed on the node.
+    assert_eq!(env.node.calls(rpc::INSTALL_GRANT), 0);
+    assert_eq!(env.node.installed_count(), 0);
+
+    // A redeemed one-shot purchase is finished: status and resume leave it alone.
+    assert!(b.status(None).unwrap().is_empty());
+    assert!(b.resume().unwrap().is_empty());
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 1);
+
+    // The output survives a restart, and one purchase buys one use: buying the offer again
+    // starts a new purchase.
+    drop(b);
+    let mut b = reopen(&env);
+    assert_eq!(b.state().purchases[0].output, v.output);
+    let again = b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap();
+    assert_eq!(again.stage, Stage::Invoiced);
+    assert_ne!(pid_of(&again), pid);
+    assert_eq!(b.state().purchases.len(), 2);
+}
+
+#[test]
+fn one_state_file_buys_both_services_and_each_is_redeemed_its_own_way() {
+    let env = env("two-services");
+    let mut b = open(&env);
+    let relay = pid_of(&b.buy(KIND, OFFER).unwrap());
+    let one_shot = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(&env, relay);
+    pay_and_confirm(&env, one_shot);
+
+    let views = b.status(None).unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v.stage == Stage::Redeemed));
+    assert_eq!(
+        env.node.installed(relay).unwrap(),
+        env.issuer.grant_bytes(relay).unwrap()
+    );
+    assert!(env.node.installed(one_shot).is_none());
+    assert_eq!(env.node.calls(rpc::INSTALL_GRANT), 1);
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 1);
+    assert_eq!(env.issuer.uses(relay), 0);
+    assert_eq!(env.issuer.uses(one_shot), 1);
+
+    // The relay purchase stays open until it expires; the one-shot purchase is finished.
+    let still_open = b.status(None).unwrap();
+    assert_eq!(still_open.len(), 1);
+    assert_eq!(still_open[0].service_kind, KIND);
+    assert_eq!(env.node.calls(rpc::INSTALL_GRANT), 1);
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 1);
+
+    // Only the one-shot purchase writes an output field.
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&env.cfg.state_file).unwrap()).unwrap();
+    assert!(on_disk["purchases"][0].get("output").is_none());
+    assert!(on_disk["purchases"][1]["output"].is_string());
+}
+
+#[test]
+fn a_lost_redeem_answer_presents_the_same_grant_and_uses_it_once() {
+    let env = env("lost-redeemgrant");
+    let mut b = open(&env);
+    let pid = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(&env, pid);
+    env.node.drop_next(rpc::REDEEM_GRANT);
+    let v = b.status(None).unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Granted);
+    assert!(v.note.unwrap().contains("present the same grant again"));
+    assert!(v.output.is_none());
+    assert_eq!(env.issuer.uses(pid), 1, "the provider did redeem it");
+
+    // While the answer is missing, buying the offer again starts nothing new.
+    let again = b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap();
+    assert_eq!(pid_of(&again), pid);
+    assert_eq!(b.state().purchases.len(), 1);
+    assert_eq!(env.issuer.invoices_created(), 1);
+
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Redeemed);
+    assert_eq!(
+        v.output.as_deref(),
+        Some(expected_output(&env, pid).as_str())
+    );
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 2);
+    assert_eq!(env.issuer.uses(pid), 1, "the retry used nothing more");
+}
+
+#[test]
+fn a_restart_around_redemption_never_uses_a_grant_twice() {
+    let env = env("restart-redeem");
+    let mut b = open(&env);
+    let first = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(&env, first);
+    // Stops after the grant is stored, before it is presented.
+    b.set_crash_point(Some(CrashPoint::AfterGranted));
+    assert!(matches!(
+        b.status(None),
+        Err(BridgeError::SimulatedCrash(CrashPoint::AfterGranted))
+    ));
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 0);
+    drop(b);
+    let mut b = reopen(&env);
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Redeemed);
+    assert_eq!(env.issuer.uses(first), 1);
+
+    // Stops right after the output is stored: nothing is presented again.
+    let second = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(&env, second);
+    b.set_crash_point(Some(CrashPoint::AfterRedeemed));
+    assert!(matches!(
+        b.status(None),
+        Err(BridgeError::SimulatedCrash(CrashPoint::AfterRedeemed))
+    ));
+    drop(b);
+    let mut b = reopen(&env);
+    assert!(b.resume().unwrap().is_empty());
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 2);
+    assert_eq!(env.issuer.uses(second), 1);
+    assert_eq!(
+        b.state().purchases[1].output.as_deref(),
+        Some(expected_output(&env, second).as_str())
+    );
+}
+
+/// Mock-contract test only: the provider side of the proposed `paidsvc_redeemgrant`, called
+/// directly. The other node's identity is a configured value, not a TLS-proven NodeId.
+#[test]
+fn mock_contract_redeemgrant_answers_a_grant_the_same_way_and_refuses_others() {
+    let env = env("redeem-contract");
+    let mut b = open(&env);
+    let relay = pid_of(&b.buy(KIND, OFFER).unwrap());
+    let one_shot = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(&env, relay);
+    pay_and_confirm(&env, one_shot);
+    let relay_grant = env.issuer.grant_bytes(relay).unwrap();
+    let one_shot_grant = env.issuer.grant_bytes(one_shot).unwrap();
+    let is_invalid_grant = |e: &RpcError| matches!(e, RpcError::Rpc { code, .. } if *code == contract::CODE_INVALID_GRANT);
+
+    let client = RpcClient::new(env.node.addr, COOKIE).unwrap();
+    let redeem = |g: &[u8]| client.call(rpc::REDEEM_GRANT, json!({"grant": hex::encode(g)}));
+    let first = redeem(&one_shot_grant).unwrap();
+    assert_eq!(redeem(&one_shot_grant).unwrap(), first);
+    assert_eq!(env.issuer.uses(one_shot), 1);
+
+    // A relay grant is redeemed on the node, never with the provider.
+    let err = redeem(&relay_grant).unwrap_err();
+    assert!(is_invalid_grant(&err), "{err}");
+    assert_eq!(env.issuer.uses(relay), 0);
+
+    // Another node cannot redeem this client's grant.
+    let other = spawn_node(&env.issuer, OTHER_CLIENT_NODE_ID, false);
+    let err = RpcClient::new(other.addr, COOKIE)
+        .unwrap()
+        .call(
+            rpc::REDEEM_GRANT,
+            json!({"grant": hex::encode(&one_shot_grant)}),
+        )
+        .unwrap_err();
+    assert!(is_invalid_grant(&err), "{err}");
+    assert_eq!(env.issuer.uses(one_shot), 1);
+
+    // Each adapter refuses the other service's grant, and only the one-shot adapter takes an
+    // output, and only for its own grant.
+    let (relay_g, one_shot_g) = (grant_of(&env, relay), grant_of(&env, one_shot));
+    let (relay_a, one_shot_a) = (adapter_for(KIND).unwrap(), adapter_for(ONE_SHOT).unwrap());
+    assert!(relay_a.check_grant(&one_shot_g).is_err());
+    assert!(one_shot_a.check_grant(&relay_g).is_err());
+    let output = hex_bytes(first["output"].as_str().unwrap()).unwrap();
+    assert!(one_shot_a.check_output(&one_shot_g, &output).is_ok());
+    assert!(one_shot_a.check_output(&relay_g, &output).is_err());
+    assert!(relay_a.check_output(&relay_g, &output).is_err());
 }

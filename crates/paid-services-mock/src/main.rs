@@ -167,8 +167,10 @@ fn node(m: &ArgMatches) -> i32 {
     );
     println!("sidecar config: {}", cfg_path.display());
     println!(
-        "offers (test data): {} relay-10 (25000 zat, 10 blocks), relay-20 (40000 zat, 20 blocks)",
-        paid_services_relay::SERVICE_KIND
+        "offers (test data): {} relay-10 (25000 zat, 10 blocks), relay-20 (40000 zat, 20 blocks); \
+{} testdata-1 (5000 zat, one use)",
+        paid_services_relay::SERVICE_KIND,
+        paid_services_testdata::SERVICE_KIND
     );
     let _ = std::io::stdout().flush();
     match m.get_one::<u64>("serve-secs") {

@@ -14,13 +14,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use paid_services_relay::RelayAdapter;
+use paid_services_testdata::TestDataAdapter;
 use paid_services_types::checks::{self, Expectations};
-use paid_services_types::codec::{self, Entitlement, Invoice, VerificationKey};
+use paid_services_types::codec::{self, Entitlement, Grant, Invoice, VerificationKey};
 use paid_services_types::contract;
 use paid_services_types::expiry::{self, WalletExpiryProfile};
 use paid_services_types::rpc::{
     self, GetGrantParams, GetGrantResult, InstallGrantParams, InstallGrantResult, PurchaseStatus,
-    RequestInvoiceParams, RequestInvoiceResult,
+    RedeemGrantParams, RedeemGrantResult, RequestInvoiceParams, RequestInvoiceResult,
 };
 use paid_services_types::service::{Redemption, ServiceAdapter};
 use paid_services_types::{hex_array, hex_bytes, uri};
@@ -38,13 +39,15 @@ pub use paid_services_types::config::SidecarConfig as Config;
 /// Printed by every command: what this prototype is not.
 pub const SIMULATION_NOTICE: &str = "SIMULATION ONLY: this prototype talks to a mock node and a mock issuer. \
 No wallet, no Zakura node and no payment are involved. paidsvc_* are proposed RPC contracts, not existing \
-Zakura RPCs, and a mock install does not show that a node consumes a stream. Do not open a printed payment \
-request in a wallet: wallet expiry support is not solved.";
+Zakura RPCs, a mock install does not show that a node consumes a stream, and a mock one-shot redemption \
+returns fixed test data. Do not open a printed payment request in a wallet: wallet expiry support is not solved.";
 
-/// The service adapters this sidecar knows. The relay stream is the only one so far.
+/// The service adapters this sidecar knows: the relay stream and the mock one-shot
+/// test-data service.
 pub fn adapter_for(service_kind: &str) -> Option<&'static dyn ServiceAdapter> {
     static RELAY: RelayAdapter = RelayAdapter;
-    let adapters: [&'static dyn ServiceAdapter; 1] = [&RELAY];
+    static TEST_DATA: TestDataAdapter = TestDataAdapter;
+    let adapters: [&'static dyn ServiceAdapter; 2] = [&RELAY, &TEST_DATA];
     adapters
         .into_iter()
         .find(|a| a.service_kind() == service_kind)
@@ -173,6 +176,8 @@ pub struct PurchaseView {
     pub payment: Option<PaymentRequest>,
     /// The verified grant's entitlement, once granted.
     pub entitlement: Option<Entitlement>,
+    /// The checked output of a grant redeemed with the provider (hex).
+    pub output: Option<String>,
     /// A note about the last step.
     pub note: Option<String>,
 }
@@ -278,6 +283,7 @@ impl Bridge {
             last_status: p.last_status.clone(),
             payment,
             entitlement,
+            output: p.output.clone(),
             note: p.note.clone(),
         }
     }
@@ -350,6 +356,19 @@ impl Bridge {
         let kind = &self.state.purchases[idx].service_kind;
         adapter_for(kind)
             .ok_or_else(|| BridgeError::Rejected(format!("no adapter for service kind {kind}")))
+    }
+
+    /// Whether a purchase still needs work. A redeemed purchase stays open only while its
+    /// service says so: the relay stream until the provider reports it expired, a service
+    /// redeemed with the provider not at all.
+    fn is_open(&self, idx: usize) -> bool {
+        let p = &self.state.purchases[idx];
+        match p.stage {
+            Stage::Redeemed => {
+                adapter_for(&p.service_kind).is_none_or(|a| a.redemption().open_after_redemption())
+            }
+            stage => stage.is_open(),
+        }
     }
 
     fn find(&self, which: &str) -> Result<usize, BridgeError> {
@@ -426,8 +445,9 @@ impl Bridge {
                 "this sidecar has no adapter for service kind {service_kind}"
             )));
         }
-        if let Some(idx) = self.state.purchases.iter().position(|p| {
-            p.service_kind == service_kind && p.offer_id == offer_id && p.stage.is_open()
+        if let Some(idx) = (0..self.state.purchases.len()).find(|&i| {
+            let p = &self.state.purchases[i];
+            p.service_kind == service_kind && p.offer_id == offer_id && self.is_open(i)
         }) {
             return match self.state.purchases[idx].stage {
                 Stage::Requested => self.request_invoice(idx),
@@ -449,6 +469,7 @@ impl Bridge {
             invoice: None,
             last_status: None,
             grant: None,
+            output: None,
             note: None,
         });
         let idx = self.state.purchases.len() - 1;
@@ -698,7 +719,7 @@ impl Bridge {
 
     fn open_indices(&self) -> Vec<usize> {
         (0..self.state.purchases.len())
-            .filter(|&i| self.state.purchases[i].stage.is_open())
+            .filter(|&i| self.is_open(i))
             .collect()
     }
 
@@ -815,8 +836,19 @@ impl Bridge {
         let grant = codec::verify_grant(&bytes, &self.issuer_key)
             .map_err(|e| BridgeError::Rejected(format!("stored grant no longer verifies: {e}")))?;
         match self.adapter(idx)?.redemption() {
-            Redemption::InstallOnNode => {}
+            Redemption::InstallOnNode => self.install(idx, grant_hex, &grant),
+            Redemption::RedeemWithProvider => self.redeem_with_provider(idx, grant_hex, &grant),
         }
+    }
+
+    /// Installs the grant on the user's own node. Installing the same bytes again changes
+    /// nothing, and the purchase stays open until the provider reports it expired.
+    fn install(
+        &mut self,
+        idx: usize,
+        grant_hex: String,
+        grant: &Grant,
+    ) -> Result<PurchaseView, BridgeError> {
         let answer: Result<InstallGrantResult, RpcError> =
             self.call(rpc::INSTALL_GRANT, &InstallGrantParams { grant: grant_hex });
         match answer {
@@ -851,6 +883,64 @@ impl Bridge {
                 Ok(self.view(idx, None))
             }
         }
+    }
+
+    /// Presents the stored grant to the provider, through the node, and stores the checked
+    /// output, which finishes the purchase. Under the proposed contract the grant is the
+    /// idempotency key, so a lost or unusable answer is retried with the same grant; the
+    /// sidecar never asks for a second grant.
+    fn redeem_with_provider(
+        &mut self,
+        idx: usize,
+        grant_hex: String,
+        grant: &Grant,
+    ) -> Result<PurchaseView, BridgeError> {
+        let adapter = self.adapter(idx)?;
+        let answer: Result<RedeemGrantResult, RpcError> =
+            self.call(rpc::REDEEM_GRANT, &RedeemGrantParams { grant: grant_hex });
+        let r = match answer {
+            Ok(r) => r,
+            Err(e @ (RpcError::Transport(_) | RpcError::Protocol(_))) => {
+                self.set_note(
+                    idx,
+                    Some(format!(
+                        "{} did not complete ({e}); the outcome is unknown. Run `resume` to present \
+                         the same grant again",
+                        rpc::REDEEM_GRANT
+                    )),
+                )?;
+                return Ok(self.view(idx, None));
+            }
+            Err(e) => {
+                self.set_note(idx, Some(format!("the provider refused the grant: {e}")))?;
+                return Ok(self.view(idx, None));
+            }
+        };
+        let checked = hex_bytes(&r.output).and_then(|output| {
+            if r.grant_id != hex::encode(grant.grant_id) {
+                return Err("the answer names another grant".to_string());
+            }
+            adapter.check_output(grant, &output).map(|()| output)
+        });
+        let output = match checked {
+            Ok(output) => output,
+            Err(reason) => {
+                self.set_note(
+                    idx,
+                    Some(format!(
+                        "the redemption answer failed a check ({reason}); not marked redeemed. \
+                         Run `resume` to present the same grant again"
+                    )),
+                )?;
+                return Ok(self.view(idx, None));
+            }
+        };
+        let p = &mut self.state.purchases[idx];
+        p.output = Some(hex::encode(&output));
+        p.stage = Stage::Redeemed;
+        p.note = None;
+        self.persist(Some(CrashPoint::AfterRedeemed))?;
+        Ok(self.view(idx, None))
     }
 
     /// Finishes whatever a lost answer or a restart left open, always with the stored ids.

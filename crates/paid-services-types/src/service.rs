@@ -10,8 +10,22 @@ use crate::codec::{Grant, Invoice};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redemption {
     /// The sidecar installs the grant on the user's own node (the proposed
-    /// `paidsvc_installgrant` method), which presents it to the provider.
+    /// `paidsvc_installgrant` method), which presents it to the provider. Installing the same
+    /// bytes again changes nothing. The purchase stays open after the install, until the
+    /// provider reports it expired.
     InstallOnNode,
+    /// The sidecar presents the grant to the provider through the node (the proposed
+    /// `paidsvc_redeemgrant` method) and gets the service's output back. The first redemption
+    /// uses the grant up; presenting the same grant again returns the same output and uses
+    /// nothing more. The purchase is finished once a checked output is stored.
+    RedeemWithProvider,
+}
+
+impl Redemption {
+    /// Whether a redeemed purchase still needs the sidecar's attention.
+    pub fn open_after_redemption(self) -> bool {
+        matches!(self, Redemption::InstallOnNode)
+    }
 }
 
 /// The service-specific part of a purchase.
@@ -28,4 +42,15 @@ pub trait ServiceAdapter {
 
     /// How a verified grant is redeemed.
     fn redemption(&self) -> Redemption;
+
+    /// Checks the output the provider returned for a [`Redemption::RedeemWithProvider`]
+    /// redemption of `grant`. Adapters that redeem another way never receive one, so the
+    /// default refuses it.
+    fn check_output(&self, grant: &Grant, output: &[u8]) -> Result<(), String> {
+        let _ = (grant, output);
+        Err(format!(
+            "service {} returns no redemption output",
+            self.service_kind()
+        ))
+    }
 }

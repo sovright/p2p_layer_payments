@@ -5,6 +5,7 @@ members = [
     "crates/paid-services-sidecar",
     "crates/paid-services-mock",
     "crates/paid-services-relay",
+    "crates/paid-services-testdata",
 ]
 
 # Settings follow zakura-core/zakura (main cb148173) so the crates can move into that tree.
@@ -21,6 +22,7 @@ publish = false
 [workspace.dependencies]
 paid-services-mock = { path = "crates/paid-services-mock" }
 paid-services-relay = { path = "crates/paid-services-relay" }
+paid-services-testdata = { path = "crates/paid-services-testdata" }
 paid-services-types = { path = "crates/paid-services-types" }
 
 base64 = "0.22.1"

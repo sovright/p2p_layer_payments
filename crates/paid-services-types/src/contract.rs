@@ -18,7 +18,8 @@ pub const CODE_PROVIDER_UNREACHABLE: i64 = 2;
 /// `UnknownService`. Final for this request_id.
 pub const CODE_REJECTED: i64 = 3;
 
-/// `paidstream_setgrant`: the node refused the grant.
+/// `paidsvc_installgrant`: the node refused the grant. `paidsvc_redeemgrant`: the provider
+/// refused it, for example a grant it does not redeem that way.
 pub const CODE_INVALID_GRANT: i64 = 4;
 
 /// The mock node's control methods only.

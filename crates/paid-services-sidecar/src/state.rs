@@ -27,15 +27,17 @@ pub enum Stage {
     Rejected,
     /// A verified grant is stored but not yet redeemed.
     Granted,
-    /// The grant was redeemed the way its service says (for the relay stream, a mock install on
-    /// the node).
+    /// The grant was redeemed the way its service says. For the relay stream that is a mock
+    /// install on the node, and the purchase stays open until it expires. For a service
+    /// redeemed with the provider it is a stored output, and the purchase is finished.
     Redeemed,
     /// The provider reported the purchase as expired.
     Expired,
 }
 
 impl Stage {
-    /// Whether the purchase still needs work.
+    /// Whether the stage alone leaves work. A redeemed purchase is also finished when its
+    /// service is redeemed with the provider; the sidecar checks that with the adapter.
     pub fn is_open(self) -> bool {
         matches!(
             self,
@@ -80,6 +82,10 @@ pub struct Purchase {
     /// Signed grant bytes, hex, exactly as received.
     #[serde(default)]
     pub grant: Option<String>,
+    /// The checked output of a grant redeemed with the provider, hex. Absent for services
+    /// redeemed on the node, so their state files keep their earlier shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     /// A note about the last step.
     #[serde(default)]
     pub note: Option<String>,
@@ -229,7 +235,11 @@ fn validate(p: &Purchase) -> Result<(), String> {
     if let Some(pid) = &p.purchase_id {
         hex_array::<16>(pid).map_err(|e| format!("purchase_id: {e}"))?;
     }
-    for (name, field) in [("invoice", &p.invoice), ("grant", &p.grant)] {
+    for (name, field) in [
+        ("invoice", &p.invoice),
+        ("grant", &p.grant),
+        ("output", &p.output),
+    ] {
         if let Some(h) = field {
             hex_bytes(h).map_err(|e| format!("{name}: {e}"))?;
         }
