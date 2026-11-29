@@ -246,7 +246,7 @@ Tests write only under `target/tmp`, each in a new directory, and delete nothing
 
 The CI workflow (`.github/workflows/ci.yml`) runs fmt, clippy, the workspace tests, an MSRV check and the supply-chain checks:
 - **cargo-deny:** `cargo deny --workspace check bans licenses sources`, with Zakura's policy in `deny.toml`.
-- **cargo-deny advisories:** `cargo deny --workspace check advisories`, as its own step, as in Zakura's CI. There are no advisory ignores.
+- **cargo-deny advisories:** `cargo deny --workspace check advisories`, as its own step, as in Zakura's CI. One advisory is ignored: RUSTSEC-2026-0620, in curve25519-dalek's AVX-512 backend, which this repository's stable builds do not compile and which has no compatible fix yet. `deny.toml` gives the reason and when to remove it.
 - **cargo-vet:** `cargo vet check --store-path ./qa/supply-chain/`. It imports the same audits as Zakura, plus Zakura's own audits.
 
 The cargo-vet exemptions follow the maintainer's decision on PR 1. There are no trust entries.
