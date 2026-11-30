@@ -175,14 +175,13 @@ impl StateStore {
                 return Err(StateError::Io(format!("{}: {e}", lock_file_path.display())))
             }
         }
+        // The store owns the lock before the state is read, so a failed load unlocks too.
+        let store = StateStore {
+            path: path.to_path_buf(),
+            _lock: lock,
+        };
         let state = load(path)?;
-        Ok((
-            StateStore {
-                path: path.to_path_buf(),
-                _lock: lock,
-            },
-            state,
-        ))
+        Ok((store, state))
     }
 
     /// The state file path.
@@ -211,6 +210,15 @@ impl StateStore {
             File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for StateStore {
+    /// Releases the lock explicitly. Closing the file is not enough: a child process that
+    /// another thread is starting holds a copy of the descriptor until its exec closes it, and
+    /// while it does, the copy keeps the lock (tests/state_lock.rs).
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
     }
 }
 
