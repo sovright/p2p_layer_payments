@@ -193,6 +193,22 @@ fn status_name(status: PurchaseStatus) -> String {
     format!("{status:?}")
 }
 
+/// Adds a warning to the view of a new purchase of an offer whose earlier purchase,
+/// `earlier`, had its grant refused: the new purchase needs its own payment.
+fn with_refusal_warning(mut v: PurchaseView, earlier: Option<&str>) -> PurchaseView {
+    if let Some(earlier) = earlier {
+        let warning = format!(
+            "an earlier purchase of this offer, {earlier}, was granted and its grant refused; \
+             this new purchase needs its own payment"
+        );
+        v.note = Some(match v.note.take() {
+            Some(n) => format!("{n}; {warning}"),
+            None => warning,
+        });
+    }
+    v
+}
+
 /// Checks that the `grant_id` of an install or redeem answer (hex, 16 bytes) names `grant`.
 /// The ids are compared as bytes, so the case of the hex does not matter.
 fn check_answer_grant_id(answer: &str, grant: &Grant) -> Result<(), String> {
@@ -456,13 +472,30 @@ impl Bridge {
                 "this sidecar has no adapter for service kind {service_kind}"
             )));
         }
+        // A purchase of this offer whose grant the provider refused: every `buy` that leads to
+        // a new payment request for the offer says so.
+        let refused_before = self
+            .state
+            .purchases
+            .iter()
+            .filter(|p| {
+                p.service_kind == service_kind
+                    && p.offer_id == offer_id
+                    && p.stage == Stage::GrantRefused
+            })
+            .filter_map(|p| p.purchase_id.clone())
+            .next_back();
         if let Some(idx) = (0..self.state.purchases.len()).find(|&i| {
             let p = &self.state.purchases[i];
             p.service_kind == service_kind && p.offer_id == offer_id && self.is_open(i)
         }) {
             return match self.state.purchases[idx].stage {
-                Stage::Requested => self.request_invoice(idx),
-                Stage::Invoiced => self.present(idx, true),
+                Stage::Requested => self
+                    .request_invoice(idx)
+                    .map(|v| with_refusal_warning(v, refused_before.as_deref())),
+                Stage::Invoiced => self
+                    .present(idx, true)
+                    .map(|v| with_refusal_warning(v, refused_before.as_deref())),
                 _ => Ok(self.view_note(
                     idx,
                     "this offer already has a granted purchase; no new purchase was started".into(),
@@ -486,6 +519,7 @@ impl Bridge {
         let idx = self.state.purchases.len() - 1;
         self.persist(Some(CrashPoint::AfterRequested))?;
         self.request_invoice(idx)
+            .map(|v| with_refusal_warning(v, refused_before.as_deref()))
     }
 
     fn request_invoice(&mut self, idx: usize) -> Result<PurchaseView, BridgeError> {
@@ -740,7 +774,7 @@ impl Bridge {
                 idx,
                 "no verified invoice yet; run `resume` to retry the invoice request with the same request_id".into(),
             )),
-            Stage::Rejected | Stage::Expired => Ok(self.view(idx, None)),
+            Stage::Rejected | Stage::Expired | Stage::GrantRefused => Ok(self.view(idx, None)),
             Stage::Granted => self.redeem(idx),
             Stage::Invoiced | Stage::Redeemed => self.poll_grant(idx),
         };
@@ -930,8 +964,18 @@ impl Bridge {
                 )?;
                 return Ok(self.view(idx, None));
             }
+            Err(RpcError::Rpc { code, message }) if contract::is_redeem_refusal(code) => {
+                return self.confirm_refusal(idx, grant, &message);
+            }
             Err(e) => {
-                self.set_note(idx, Some(format!("the provider refused the grant: {e}")))?;
+                self.set_note(
+                    idx,
+                    Some(format!(
+                        "{} failed ({e}); the outcome is unknown. Run `resume` to present the \
+                         same grant again",
+                        rpc::REDEEM_GRANT
+                    )),
+                )?;
                 return Ok(self.view(idx, None));
             }
         };
@@ -960,6 +1004,118 @@ impl Bridge {
         Ok(self.view(idx, None))
     }
 
+    /// Decides what a code 4 from `paidsvc_redeemgrant` means for the purchase. The sidecar
+    /// treats the refusal as final, and closes the purchase, only when nothing it can check
+    /// points elsewhere:
+    /// - the grant still passes every check against the node's identity, read again here, and
+    ///   the configuration (a node that now reports another NodeId is answered code 4 too);
+    /// - the provider still reports the same grant as issued (a provider that lost its
+    ///   records answers code 4 and no longer knows the purchase).
+    ///
+    /// Otherwise the purchase stays open with its grant, and `resume` presents the same grant
+    /// again.
+    fn confirm_refusal(
+        &mut self,
+        idx: usize,
+        grant: &Grant,
+        message: &str,
+    ) -> Result<PurchaseView, BridgeError> {
+        let refused = format!("the provider refused the grant with code 4 ({message})");
+        // The NodeId read earlier in this run may be stale; the check needs the current one.
+        self.node_id = None;
+        let matches_now = match self.expectations() {
+            Err(e) => Err(format!(
+                "the node's identity could not be read to check the grant ({e})"
+            )),
+            Ok(exp) => self
+                .stored_invoice(idx)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| {
+                    checks::check_grant(grant, &inv, &exp)
+                        .map_err(|e| e.to_string())
+                        .and_then(|()| self.adapter(idx).map_err(|e| e.to_string()))
+                        .and_then(|a| a.check_grant(grant))
+                        .map_err(|e| {
+                            format!("the grant does not match this node or configuration now ({e})")
+                        })
+                }),
+        };
+        if let Err(why) = matches_now {
+            return self.keep_granted(idx, format!("{refused}, but {why}"));
+        }
+
+        let stored = self.state.purchases[idx]
+            .grant
+            .as_deref()
+            .and_then(|g| hex_bytes(g).ok());
+        let answer: Result<GetGrantResult, RpcError> = self.call(
+            rpc::GET_GRANT,
+            &GetGrantParams {
+                purchase_id: hex::encode(grant.purchase_id),
+            },
+        );
+        let reported = match answer {
+            Err(e) => Err(format!("{} failed ({e})", rpc::GET_GRANT)),
+            Ok(a) => {
+                self.state.purchases[idx].last_status = Some(status_name(a.status));
+                let reported_grant = a.grant.as_deref().and_then(|g| hex_bytes(g).ok());
+                match a.status {
+                    PurchaseStatus::Issued
+                        if reported_grant.is_some() && reported_grant == stored =>
+                    {
+                        Ok(())
+                    }
+                    PurchaseStatus::NotFound => Err(
+                        "the provider reports the purchase as NotFound. A provider that lost its \
+                         records answers this way, which breaks the proposed contract"
+                            .to_string(),
+                    ),
+                    PurchaseStatus::Issued if reported_grant.is_none() => Err(
+                        "the provider reports the purchase as Issued without a usable grant"
+                            .to_string(),
+                    ),
+                    PurchaseStatus::Issued => Err(
+                        "the provider reports another grant for this purchase as issued"
+                            .to_string(),
+                    ),
+                    status => Err(format!(
+                        "the provider reports the purchase as {}",
+                        status_name(status)
+                    )),
+                }
+            }
+        };
+        if let Err(why) = reported {
+            return self.keep_granted(
+                idx,
+                format!("{refused}, but {why}, so the refusal is not shown to be final"),
+            );
+        }
+
+        let p = &mut self.state.purchases[idx];
+        p.stage = Stage::GrantRefused;
+        p.note = Some(format!(
+            "{refused}. The grant still matches this node and the provider still reports it as \
+             issued, so the refusal is treated as final for this grant. Under the proposed \
+             contract a code 4 means nothing was redeemed. The issuer had granted this \
+             purchase; its request_id, purchase_id, invoice and grant are kept. Buying the \
+             offer again starts a new purchase that needs its own payment"
+        ));
+        self.persist(None)?;
+        Ok(self.view(idx, None))
+    }
+
+    /// Keeps a purchase at `granted` with its grant, explaining why.
+    fn keep_granted(&mut self, idx: usize, why: String) -> Result<PurchaseView, BridgeError> {
+        self.set_note(
+            idx,
+            Some(format!(
+                "{why}; the purchase stays open, and `resume` presents the same grant again"
+            )),
+        )?;
+        Ok(self.view(idx, None))
+    }
+
     /// Finishes whatever a lost answer or a restart left open, always with the stored ids.
     pub fn resume(&mut self) -> Result<Vec<PurchaseView>, BridgeError> {
         let mut out = Vec::new();
@@ -974,7 +1130,7 @@ impl Bridge {
                 },
                 Stage::Granted => self.redeem(idx),
                 Stage::Redeemed => self.redeem(idx).and_then(|_| self.refresh(idx)),
-                Stage::Rejected | Stage::Expired => Ok(self.view(idx, None)),
+                Stage::Rejected | Stage::Expired | Stage::GrantRefused => Ok(self.view(idx, None)),
             };
             match result {
                 Ok(v) => out.push(v),
@@ -999,6 +1155,11 @@ impl Bridge {
                 Ok(self.withheld(idx, "a grant was already issued for this purchase"))
             }
             Stage::Expired => Ok(self.withheld(idx, "the purchase expired")),
+            Stage::GrantRefused => Ok(self.withheld(
+                idx,
+                "the provider refused this purchase's grant after the issuer granted it; no \
+                 payment request is shown",
+            )),
         }
     }
 }

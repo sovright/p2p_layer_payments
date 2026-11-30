@@ -33,6 +33,13 @@ pub enum Stage {
     Redeemed,
     /// The provider reported the purchase as expired.
     Expired,
+    /// The provider refused the grant (`paidsvc_redeemgrant` code 4), and the sidecar treated
+    /// the refusal as final after two checks: the grant still matched the node and the
+    /// configuration, and the provider still reported the same grant as issued. Under the
+    /// proposed contract nothing was redeemed. The issuer had granted the purchase, so its ids,
+    /// invoice and grant stay. Sidecars from before this stage refuse a state file that holds
+    /// it.
+    GrantRefused,
 }
 
 impl Stage {
@@ -54,6 +61,7 @@ impl Stage {
             Stage::Granted => "granted",
             Stage::Redeemed => "redeemed",
             Stage::Expired => "expired",
+            Stage::GrantRefused => "grant_refused",
         }
     }
 }
@@ -257,5 +265,9 @@ fn validate(p: &Purchase) -> Result<(), String> {
         Stage::Granted => needs(p.invoice.is_some() && p.grant.is_some(), "a grant"),
         Stage::Redeemed => needs(p.invoice.is_some() && p.grant.is_some(), "a redeemed grant"),
         Stage::Expired => needs(p.purchase_id.is_some(), "a purchase_id"),
+        Stage::GrantRefused => needs(
+            p.purchase_id.is_some() && p.invoice.is_some() && p.grant.is_some(),
+            "its purchase_id, invoice and grant",
+        ),
     }
 }

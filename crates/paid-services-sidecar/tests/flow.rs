@@ -104,9 +104,14 @@ fn open(env: &Env) -> Bridge {
 /// `a_second_process_on_the_same_state_is_locked_out`; the cause is an unverified hypothesis),
 /// so only `Locked` is retried, within a fixed bound.
 fn reopen(env: &Env) -> Bridge {
+    reopen_with(&env.cfg)
+}
+
+/// [`reopen`] with another configuration of the same state, for example another node.
+fn reopen_with(cfg: &Config) -> Bridge {
     let start = Instant::now();
     loop {
-        match Bridge::open(env.cfg.clone()) {
+        match Bridge::open(cfg.clone()) {
             Ok(b) => return b,
             Err(BridgeError::State(StateError::Locked(_)))
                 if start.elapsed() < Duration::from_secs(5) =>
@@ -633,6 +638,18 @@ fn corrupt_state_file_is_refused_and_left_untouched() {
             "unknown-format",
             json!({"format": 99, "purchases": []}).to_string(),
         ),
+        (
+            "grant-refused-without-grant",
+            json!({"format": 2, "purchases": [{
+                "request_id": "00112233445566778899aabbccddeeff",
+                "service_kind": ONE_SHOT,
+                "offer_id": ONE_SHOT_OFFER,
+                "stage": "grant_refused",
+                "purchase_id": "ffeeddccbbaa99887766554433221100",
+                "invoice": "00"
+            }]})
+            .to_string(),
+        ),
     ] {
         let env = env(&format!("corrupt-{name}"));
         std::fs::write(&env.cfg.state_file, &contents).unwrap();
@@ -641,6 +658,12 @@ fn corrupt_state_file_is_refused_and_left_untouched() {
             matches!(err, BridgeError::State(StateError::Corrupt { .. })),
             "{name}: {err}"
         );
+        if name == "grant-refused-without-grant" {
+            assert!(
+                err.to_string().contains("stage grant_refused without"),
+                "{name}: {err}"
+            );
+        }
         let cfg_path = write_config(&env);
         let out = cli(&["--config", cfg_path.to_str().unwrap(), "status"]);
         assert_eq!(out.status.code(), Some(4), "{name}: {}", text(&out.stderr));
@@ -1330,6 +1353,299 @@ fn a_redeem_answer_names_the_grant_by_its_bytes() {
             Some(expected_output(&env, pid).as_str()),
             "{tamper:?}"
         );
+        assert_eq!(env.issuer.uses(pid), 1, "{tamper:?}");
+    }
+}
+
+const REFUSAL: &str = "InvalidGrant: refused by the test provider";
+
+/// Buys and pays a one-shot purchase, then stops right after the grant is stored, before it is
+/// presented. Returns the purchase id; the bridge is dropped.
+fn granted_one_shot(env: &Env) -> [u8; 16] {
+    let mut b = open(env);
+    let pid = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(env, pid);
+    b.set_crash_point(Some(CrashPoint::AfterGranted));
+    assert!(matches!(
+        b.status(None),
+        Err(BridgeError::SimulatedCrash(CrashPoint::AfterGranted))
+    ));
+    pid
+}
+
+/// A code 4 from `paidsvc_redeemgrant` closes a one-shot purchase when the grant still matches
+/// the node and the provider still reports that grant as issued. Nothing is redeemed, the paid
+/// purchase keeps its ids for reconciliation, and the offer can be bought again.
+#[test]
+fn a_final_redeem_refusal_closes_the_purchase_and_frees_the_offer() {
+    let env = env("redeem-refused");
+    let mut b = open(&env);
+    let pid = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(&env, pid);
+    env.node.fail_next(
+        rpc::REDEEM_GRANT,
+        contract::CODE_INVALID_GRANT,
+        REFUSAL,
+        false,
+    );
+    let v = b.status(None).unwrap().remove(0);
+    assert_eq!(v.stage.as_str(), "grant_refused");
+    let note = v.note.clone().unwrap();
+    assert!(
+        note.contains("refused by the test provider")
+            && note.contains("final")
+            && note.contains("kept"),
+        "{note}"
+    );
+    assert!(v.output.is_none());
+    assert_eq!(env.issuer.uses(pid), 0);
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 1);
+
+    // The record keeps what reconciling the payment needs.
+    assert_eq!(stage_on_disk(&env.cfg.state_file), "grant_refused");
+    let p = &b.state().purchases[0];
+    assert!(p.purchase_id.is_some() && p.invoice.is_some() && p.grant.is_some());
+
+    // The purchase is closed: nothing presents the grant again.
+    assert!(b.status(None).unwrap().is_empty());
+    assert!(b.resume().unwrap().is_empty());
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 1);
+    let shown = b.show(&hex::encode(pid)).unwrap();
+    assert!(withheld(&shown).contains("refused"), "{}", withheld(&shown));
+
+    // The offer is free again; the new purchase needs its own payment and says so.
+    let again = b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap();
+    assert_eq!(again.stage, Stage::Invoiced);
+    assert_ne!(pid_of(&again), pid);
+    assert_eq!(b.state().purchases.len(), 2);
+    assert_eq!(env.issuer.invoices_created(), 2);
+    let note = again.note.unwrap_or_default();
+    assert!(
+        note.contains(&hex::encode(pid)) && note.contains("own payment"),
+        "{note}"
+    );
+}
+
+/// Every other redeem error leaves the outcome unknown under the contract: the purchase keeps
+/// its grant, the offer stays taken, and `resume` presents the same grant again.
+#[test]
+fn nonfinal_redeem_errors_keep_the_grant_and_say_the_outcome_is_unknown() {
+    for code in [1, 2, 3, 9, 42, -32601] {
+        let env = env(&format!("redeem-nonfinal-{code}"));
+        let mut b = open(&env);
+        let pid = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+        pay_and_confirm(&env, pid);
+        env.node
+            .fail_next(rpc::REDEEM_GRANT, code, "test error", false);
+        let v = b.status(None).unwrap().remove(0);
+        assert_eq!(v.stage, Stage::Granted, "{code}");
+        let note = v.note.unwrap();
+        assert!(
+            note.contains("outcome is unknown") && !note.contains("refused"),
+            "{code}: {note}"
+        );
+        assert_eq!(
+            pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap()),
+            pid,
+            "{code}"
+        );
+        assert_eq!(env.issuer.invoices_created(), 1, "{code}");
+        let v = b.resume().unwrap().remove(0);
+        assert_eq!(v.stage, Stage::Redeemed, "{code}");
+        assert_eq!(env.issuer.uses(pid), 1, "{code}");
+    }
+
+    // The provider redeemed the grant before the error was sent. Closing on this error would
+    // drop a grant that was already used; the retry gets the same output and uses nothing more.
+    let env = env("redeem-nonfinal-after-processing");
+    let mut b = open(&env);
+    let pid = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+    pay_and_confirm(&env, pid);
+    env.node.fail_next(
+        rpc::REDEEM_GRANT,
+        contract::CODE_PROVIDER_UNREACHABLE,
+        "test error",
+        true,
+    );
+    let v = b.status(None).unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Granted);
+    assert_eq!(env.issuer.uses(pid), 1);
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Redeemed);
+    assert_eq!(
+        v.output.as_deref(),
+        Some(expected_output(&env, pid).as_str())
+    );
+    assert_eq!(env.issuer.uses(pid), 1);
+}
+
+/// A code 4 for a grant bound to another NodeId than the node reports now is not final: the
+/// node's identity may come back. The purchase stays open, and the same grant is redeemed once
+/// when it does.
+#[test]
+fn a_code_4_after_the_node_changed_identity_keeps_the_purchase_open() {
+    let env = env("redeem-other-identity");
+    let pid = granted_one_shot(&env);
+
+    let other = spawn_node(&env.issuer, OTHER_CLIENT_NODE_ID, false);
+    let mut cfg = env.cfg.clone();
+    cfg.node_rpc = other.addr;
+    let mut b = reopen_with(&cfg);
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Granted);
+    let note = v.note.unwrap();
+    assert!(
+        note.contains("code 4") && note.contains("does not match"),
+        "{note}"
+    );
+    assert_eq!(other.calls(rpc::REDEEM_GRANT), 1);
+    // The identity check alone kept it open: the provider was not asked for its status.
+    assert_eq!(other.calls(rpc::GET_GRANT), 0);
+    assert_eq!(env.issuer.uses(pid), 0);
+    drop(b);
+
+    let mut b = reopen(&env);
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Redeemed);
+    assert_eq!(env.issuer.uses(pid), 1);
+}
+
+/// A provider that lost its records answers code 4 and no longer knows the purchase. That
+/// breaks the proposed contract, and it does not show the refusal is final: the purchase stays
+/// open, nothing new is bought, and the same grant is redeemed once if the records come back.
+#[test]
+fn a_code_4_from_a_provider_that_lost_its_records_keeps_the_purchase_open() {
+    let env = env("redeem-lost-records");
+    let pid = granted_one_shot(&env);
+
+    // Same issuer key and provider, no records: a provider restarted without its storage.
+    let forgetful = MockIssuer::new(MockParams::default());
+    let node = spawn_node(&forgetful, TEST_CLIENT_NODE_ID, false);
+    let mut cfg = env.cfg.clone();
+    cfg.node_rpc = node.addr;
+    let mut b = reopen_with(&cfg);
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Granted);
+    let note = v.note.unwrap();
+    assert!(
+        note.contains("code 4") && note.contains("NotFound") && note.contains("stays open"),
+        "{note}"
+    );
+    assert_eq!(pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap()), pid);
+    assert_eq!(forgetful.invoices_created(), 0);
+    drop(b);
+
+    let mut b = reopen(&env);
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage, Stage::Redeemed);
+    assert_eq!(env.issuer.uses(pid), 1);
+}
+
+/// A state file written before this change can hold a one-shot purchase at `granted` with the
+/// old "refused" note. The note decides nothing; the next answer to the same grant does.
+#[test]
+fn an_old_refusal_note_does_not_decide_a_granted_purchase() {
+    let env = env("redeem-old-note");
+    let pid = granted_one_shot(&env);
+    let mut on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&env.cfg.state_file).unwrap()).unwrap();
+    on_disk["purchases"][0]["note"] =
+        json!("the provider refused the grant: node error 4: InvalidGrant: an earlier answer");
+    std::fs::write(
+        &env.cfg.state_file,
+        serde_json::to_vec_pretty(&on_disk).unwrap(),
+    )
+    .unwrap();
+
+    let mut b = reopen(&env);
+    assert_eq!(pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap()), pid);
+    assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 0);
+    env.node.fail_next(
+        rpc::REDEEM_GRANT,
+        contract::CODE_INVALID_GRANT,
+        REFUSAL,
+        false,
+    );
+    let v = b.resume().unwrap().remove(0);
+    assert_eq!(v.stage.as_str(), "grant_refused");
+    assert_eq!(env.issuer.uses(pid), 0);
+}
+
+/// A code 4 is not confirmed while a check cannot be completed: the node's identity cannot be
+/// read, or the provider's status does not arrive. The purchase stays open, and the same grant
+/// is redeemed once on the next `resume`.
+#[test]
+fn a_code_4_whose_checks_get_no_answer_keeps_the_purchase_open() {
+    for case in ["drop-getgrant", "getgrant-code-2", "drop-getminermeshinfo"] {
+        let env = env(&format!("redeem-unconfirmed-{case}"));
+        let pid = granted_one_shot(&env);
+        let mut b = reopen(&env);
+        env.node.fail_next(
+            rpc::REDEEM_GRANT,
+            contract::CODE_INVALID_GRANT,
+            REFUSAL,
+            false,
+        );
+        match case {
+            "drop-getgrant" => env.node.drop_next(rpc::GET_GRANT),
+            "getgrant-code-2" => env.node.fail_next(
+                rpc::GET_GRANT,
+                contract::CODE_PROVIDER_UNREACHABLE,
+                "test error",
+                false,
+            ),
+            _ => env.node.drop_next("getminermeshinfo"),
+        }
+        let v = b.resume().unwrap().remove(0);
+        assert_eq!(v.stage, Stage::Granted, "{case}");
+        let note = v.note.unwrap();
+        let expected = if case == "drop-getminermeshinfo" {
+            "identity could not be read"
+        } else {
+            "paidsvc_getgrant failed"
+        };
+        assert!(
+            note.contains(expected) && note.contains("stays open"),
+            "{case}: {note}"
+        );
+        assert_eq!(env.issuer.uses(pid), 0, "{case}");
+
+        let v = b.resume().unwrap().remove(0);
+        assert_eq!(v.stage, Stage::Redeemed, "{case}");
+        assert_eq!(env.issuer.uses(pid), 1, "{case}");
+    }
+}
+
+/// A code 4 is not confirmed when the provider reports another grant for the purchase, or
+/// none, as issued: that is not the same grant the sidecar holds.
+#[test]
+fn a_code_4_while_the_provider_reports_another_or_no_grant_keeps_the_purchase_open() {
+    for (tamper, expected) in [
+        (Tamper::GrantOtherClient, "another grant"),
+        (Tamper::IssuedWithoutGrant, "without a usable grant"),
+    ] {
+        let env = env(&format!("redeem-other-grant-{tamper:?}"));
+        let pid = granted_one_shot(&env);
+        let mut b = reopen(&env);
+        env.node.set_tamper(tamper);
+        env.node.fail_next(
+            rpc::REDEEM_GRANT,
+            contract::CODE_INVALID_GRANT,
+            REFUSAL,
+            false,
+        );
+        let v = b.resume().unwrap().remove(0);
+        assert_eq!(v.stage, Stage::Granted, "{tamper:?}");
+        let note = v.note.unwrap();
+        assert!(
+            note.contains(expected) && note.contains("stays open"),
+            "{tamper:?}: {note}"
+        );
+        assert_eq!(env.issuer.uses(pid), 0, "{tamper:?}");
+
+        env.node.set_tamper(Tamper::None);
+        let v = b.resume().unwrap().remove(0);
+        assert_eq!(v.stage, Stage::Redeemed, "{tamper:?}");
         assert_eq!(env.issuer.uses(pid), 1, "{tamper:?}");
     }
 }
