@@ -59,10 +59,12 @@ pub const INSTALL_GRANT: &str = "paidsvc_installgrant";
 ///
 /// The node sends the grant over its authenticated P2P session with the provider and returns
 /// the provider's answer unchanged. The grant is the idempotency key: the first redemption
-/// uses the grant up, and every later redemption of the same grant by the same client gets
-/// the same output and uses nothing more, so a lost answer is retried with the same grant. A
-/// grant the provider does not redeem this way is refused (code 4). Any other error, or no
-/// answer, leaves the outcome unknown.
+/// uses the grant up, and the provider stores the output durably before it answers. Every
+/// later redemption of the same grant by the same client, including one after the provider
+/// restarts, is answered from the stored output and uses nothing more. So a lost answer is
+/// retried with the same grant, and a service whose output would differ on a second run still
+/// answers the same. A grant the provider does not redeem this way is refused (code 4). Any
+/// other error, or no answer, leaves the outcome unknown.
 pub const REDEEM_GRANT: &str = "paidsvc_redeemgrant";
 
 /// Parameters of [`REQUEST_INVOICE`].

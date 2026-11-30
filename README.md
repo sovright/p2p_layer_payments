@@ -113,6 +113,8 @@ The one-shot test-data adapter (`paid-services-testdata`):
 **Reusing a grant.** The two redemptions differ in what a second attempt means:
 - **Install on the node (relay):** installing the same bytes again changes nothing. The purchase stays open until the provider reports it expired, and `resume` installs the same grant again.
 - **Redeem with the provider (one-shot):** the grant is the idempotency key. The first redemption uses the grant up. Presenting the same grant again, after a lost answer or a restart, gets the same output and uses nothing more. Once the sidecar has stored a checked output, the purchase is finished, and buying the offer again starts a new purchase. Another client's grant, and a grant of a service redeemed on the node, are refused with code 4. This is the proposed contract, implemented by the mock provider only.
+  - **The output is stored durably.** The provider stores it before it answers, and answers every later redemption of that grant from what it stored, also after its own restart. A service whose output would differ on a second run therefore still answers the same.
+  - **The mock keeps its redemptions in memory**, so it meets this only while it runs.
 
 The sidecar refuses a service kind it has no adapter for before sending any request.
 
@@ -201,6 +203,7 @@ Zakura answers handler errors with HTTP 200 (`zakura-rpc/src/server/http.rs:180`
 - **`Pending` does not mean "not paid".** It means the provider has seen no payment yet. A payment that was just broadcast may not have been seen. Showing the QR code or link again cannot prevent a second payment: `show` only warns.
 - **A mock grant install is not stream consumption.** `paidsvc_installgrant` on the mock node only records the grant. No node receives or consumes a paid stream.
 - **No wallet result reaches the sidecar.** QR and deep-link wallets return nothing to the caller, so the sidecar cannot detect a lost wallet answer.
+- **One-shot grants have no deadline.** A `OneShot` entitlement carries no expiry height, and the mock expires only height-window grants. A one-shot purchase whose provider never answers stays open, and `resume` keeps presenting the same grant. A real one-shot service will need a deadline. Where it would live is open: putting it in the grant would change the signed grant format, and none is added here.
 - **The real node side does not exist yet:** the four RPCs, the P2P services, grant persistence in the node, and capability allocation.
 - **Not in this PR:** a catalogue of signed provider offers, and spending caps per service kind. Only the per-purchase limit exists.
 

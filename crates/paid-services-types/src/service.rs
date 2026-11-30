@@ -16,8 +16,9 @@ pub enum Redemption {
     InstallOnNode,
     /// The sidecar presents the grant to the provider through the node (the proposed
     /// `paidsvc_redeemgrant` method) and gets the service's output back. The first redemption
-    /// uses the grant up; presenting the same grant again returns the same output and uses
-    /// nothing more. The purchase is finished once a checked output is stored.
+    /// uses the grant up, and the provider stores the output durably before it answers.
+    /// Presenting the same grant again, also after the provider restarts, returns the stored
+    /// output and uses nothing more. The purchase is finished once a checked output is stored.
     RedeemWithProvider,
 }
 

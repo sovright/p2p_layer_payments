@@ -193,6 +193,17 @@ fn status_name(status: PurchaseStatus) -> String {
     format!("{status:?}")
 }
 
+/// Checks that the `grant_id` of an install or redeem answer (hex, 16 bytes) names `grant`.
+/// The ids are compared as bytes, so the case of the hex does not matter.
+fn check_answer_grant_id(answer: &str, grant: &Grant) -> Result<(), String> {
+    let id = hex_array::<16>(answer)
+        .map_err(|e| format!("the answer's grant_id is not 16 bytes of hex: {e}"))?;
+    if id != grant.grant_id {
+        return Err("the answer names another grant".into());
+    }
+    Ok(())
+}
+
 /// An open sidecar: configuration, node client and locked state.
 pub struct Bridge {
     cfg: Config,
@@ -853,10 +864,18 @@ impl Bridge {
             self.call(rpc::INSTALL_GRANT, &InstallGrantParams { grant: grant_hex });
         match answer {
             Ok(r) => {
-                if !r.installed || r.grant_id != hex::encode(grant.grant_id) {
+                let mismatch = if r.installed {
+                    check_answer_grant_id(&r.grant_id, grant).err()
+                } else {
+                    Some("installed is false".to_string())
+                };
+                if let Some(reason) = mismatch {
                     self.set_note(
                         idx,
-                        Some("the node's install answer does not match the grant; not marked redeemed".into()),
+                        Some(format!(
+                            "the node's install answer does not match the grant ({reason}); not \
+                             marked redeemed"
+                        )),
                     )?;
                     return Ok(self.view(idx, None));
                 }
@@ -917,9 +936,7 @@ impl Bridge {
             }
         };
         let checked = hex_bytes(&r.output).and_then(|output| {
-            if r.grant_id != hex::encode(grant.grant_id) {
-                return Err("the answer names another grant".to_string());
-            }
+            check_answer_grant_id(&r.grant_id, grant)?;
             adapter.check_output(grant, &output).map(|()| output)
         });
         let output = match checked {

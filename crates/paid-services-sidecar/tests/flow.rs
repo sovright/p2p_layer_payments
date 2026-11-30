@@ -1255,3 +1255,81 @@ fn mock_contract_redeemgrant_answers_a_grant_the_same_way_and_refuses_others() {
     assert!(one_shot_a.check_output(&relay_g, &output).is_err());
     assert!(relay_a.check_output(&relay_g, &output).is_err());
 }
+
+/// How each tampered `grant_id` in an install or redeem answer is handled: uppercase hex names
+/// the same grant, while bad hex or another grant's id keeps the purchase for a retry.
+const GRANT_ID_ANSWERS: [(Tamper, Option<&str>); 3] = [
+    (Tamper::GrantIdUppercase, None),
+    (Tamper::GrantIdMalformed, Some("not 16 bytes of hex")),
+    (Tamper::OtherGrantId, Some("names another grant")),
+];
+
+#[test]
+fn an_install_answer_names_the_grant_by_its_bytes() {
+    for (tamper, refused) in GRANT_ID_ANSWERS {
+        let env = env(&format!("install-grant-id-{tamper:?}"));
+        let mut b = open(&env);
+        let pid = pid_of(&b.buy(KIND, OFFER).unwrap());
+        pay_and_confirm(&env, pid);
+        env.node.set_tamper(tamper);
+        let v = b.status(None).unwrap().remove(0);
+        let v = match refused {
+            None => v,
+            Some(reason) => {
+                assert_eq!(v.stage, Stage::Granted, "{tamper:?}");
+                let note = v.note.unwrap();
+                assert!(
+                    note.contains("does not match the grant") && note.contains(reason),
+                    "{tamper:?}: {note}"
+                );
+                // An honest answer to the retry finishes the install of the same grant.
+                env.node.set_tamper(Tamper::None);
+                b.resume().unwrap().remove(0)
+            }
+        };
+        assert_eq!(v.stage, Stage::Redeemed, "{tamper:?}");
+        assert!(v.note.is_none(), "{tamper:?}");
+        assert_eq!(env.node.installed_count(), 1, "{tamper:?}");
+        assert_eq!(
+            env.node.installed(pid).unwrap(),
+            env.issuer.grant_bytes(pid).unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_redeem_answer_names_the_grant_by_its_bytes() {
+    for (tamper, refused) in GRANT_ID_ANSWERS {
+        let env = env(&format!("redeem-grant-id-{tamper:?}"));
+        let mut b = open(&env);
+        let pid = pid_of(&b.buy(ONE_SHOT, ONE_SHOT_OFFER).unwrap());
+        pay_and_confirm(&env, pid);
+        env.node.set_tamper(tamper);
+        let v = b.status(None).unwrap().remove(0);
+        let v = match refused {
+            None => v,
+            Some(reason) => {
+                assert_eq!(v.stage, Stage::Granted, "{tamper:?}");
+                assert!(v.output.is_none(), "{tamper:?}");
+                let note = v.note.unwrap();
+                assert!(
+                    note.contains("failed a check") && note.contains(reason),
+                    "{tamper:?}: {note}"
+                );
+                // An honest answer to the retry returns the output of the same grant.
+                env.node.set_tamper(Tamper::None);
+                let v = b.resume().unwrap().remove(0);
+                assert_eq!(env.node.calls(rpc::REDEEM_GRANT), 2, "{tamper:?}");
+                v
+            }
+        };
+        assert_eq!(v.stage, Stage::Redeemed, "{tamper:?}");
+        assert!(v.note.is_none(), "{tamper:?}");
+        assert_eq!(
+            v.output.as_deref(),
+            Some(expected_output(&env, pid).as_str()),
+            "{tamper:?}"
+        );
+        assert_eq!(env.issuer.uses(pid), 1, "{tamper:?}");
+    }
+}

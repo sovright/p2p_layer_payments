@@ -149,6 +149,12 @@ pub enum Tamper {
     IssuedWithoutGrant,
     /// A recorded invoice request answered with bad hex.
     MalformedInvoiceAnswer,
+    /// Install and redeem answers name the grant in uppercase hex.
+    GrantIdUppercase,
+    /// Install and redeem answers name the grant with bad hex.
+    GrantIdMalformed,
+    /// Install and redeem answers name another grant.
+    OtherGrantId,
 }
 
 impl Tamper {
@@ -166,11 +172,28 @@ impl Tamper {
         ("grant-other-client", Tamper::GrantOtherClient),
         ("issued-without-grant", Tamper::IssuedWithoutGrant),
         ("malformed-invoice-answer", Tamper::MalformedInvoiceAnswer),
+        ("grant-id-uppercase", Tamper::GrantIdUppercase),
+        ("grant-id-malformed", Tamper::GrantIdMalformed),
+        ("other-grant-id", Tamper::OtherGrantId),
     ];
 
     /// The mode with this control name.
     pub fn parse(s: &str) -> Option<Tamper> {
         Self::NAMES.iter().find(|(n, _)| *n == s).map(|(_, t)| *t)
+    }
+}
+
+/// The `grant_id` an install or redeem answer carries, as `tamper` corrupts it.
+fn answer_grant_id(tamper: Tamper, grant_id: [u8; 16]) -> String {
+    match tamper {
+        Tamper::GrantIdUppercase => hex::encode_upper(grant_id),
+        Tamper::GrantIdMalformed => "not hex".into(),
+        Tamper::OtherGrantId => {
+            let mut other = grant_id;
+            other[0] ^= 1;
+            hex::encode(other)
+        }
+        _ => hex::encode(grant_id),
     }
 }
 
@@ -542,7 +565,9 @@ impl MockIssuer {
     /// Redeems a one-shot test-data grant for `client`. The grant is the idempotency key: the
     /// first redemption uses it up and records the output; the same grant again gets the same
     /// output and uses nothing more. Grants of services redeemed on the user's node, and
-    /// grants that are not the one issued for their purchase and client, are refused.
+    /// grants that are not the one issued for their purchase and client, are refused. The
+    /// records live in memory only, so the mock meets the proposed contract only while it
+    /// runs: after a restart it has forgotten every redemption.
     pub fn redeem(
         &self,
         client: [u8; 32],
@@ -803,8 +828,9 @@ impl MockNode {
                     .issuer
                     .redeem(node_id, &bytes)
                     .map_err(|e| (e.code(), e.message()))?;
+                let tamper = self.lock().tamper;
                 Ok(json!({
-                    "grant_id": hex::encode(grant_id),
+                    "grant_id": answer_grant_id(tamper, grant_id),
                     "output": hex::encode(output),
                     "simulated": true
                 }))
@@ -887,7 +913,7 @@ impl MockNode {
         s.installed.insert(grant.purchase_id, bytes);
         Ok(json!({
             "installed": true,
-            "grant_id": hex::encode(grant.grant_id),
+            "grant_id": answer_grant_id(s.tamper, grant.grant_id),
             "simulated": true,
             "note": "mock install; no stream is consumed"
         }))
