@@ -152,6 +152,8 @@ Otherwise the request is withheld. The local height is only ever used to withhol
 
 `PaymentSeen` and every status other than `Pending` withhold the request. What should happen to money that misses the rule is open: see [`docs/missed-payments-proposal.md`](docs/missed-payments-proposal.md), a proposal that nothing implements.
 
+An `Expired` answer without a grant closes the purchase: its stage becomes `expired`, and the next `buy` of that offer starts a new purchase. `status` closes it, and so do `buy`, `show` and `resume` when they get that answer before showing the request. The command that closes it starts no new purchase itself.
+
 **Grant:** checked like the invoice, plus three things:
 - the service kind, offer, `purchase_id` and `service_params` match the invoice;
 - the entitlement matches the terms;
@@ -175,7 +177,7 @@ These are prototype values, defined in `crates/paid-services-types/src/contract.
 | 2 | `ProviderUnreachable` | Kept. The provider may or may not have recorded the request. |
 | 3 | `Rejected` | Final. The provider refused the request, for example with `RequestConflict` or `UnknownService`. |
 | 4 | `InvalidGrant` | `paidsvc_installgrant` only: the node refused the grant. |
-| 9 | mock control | Mock node only: its control methods, and an answer the mock cannot build (an encoding failure, or a mock tip too high for an invoice deadline). Kept, like every code but 3. |
+| 9 | mock control | Mock node only: its control methods, and an answer the mock cannot build (an encoding failure, or a mock tip too high for an invoice deadline). For `paidsvc_requestinvoice` it is not final: the purchase stays `requested` with its request_id, and `resume` or the next `buy` retries the same request. A mock tip that is too high stays too high, so that retry gets code 9 again. |
 
 Only code 3 ends a purchase. Every other error answer leaves the purchase in `requested` with its request_id, and so does a missing answer. That covers codes the sidecar does not recognise and standard JSON-RPC codes. `resume`, or the next `buy` for the same offer, retries the same request. A new request_id is never created for it.
 
