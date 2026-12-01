@@ -47,6 +47,8 @@ paid-services-sidecar --config FILE buy SERVICE_KIND OFFER_ID  # new purchase, o
 paid-services-sidecar --config FILE status [PURCHASE]          # ask the provider (through the node) for the status
 paid-services-sidecar --config FILE resume                     # finish what a lost answer or a restart left open
 paid-services-sidecar --config FILE show PURCHASE              # show a still-pending payment request again
+paid-services-sidecar --config FILE release PURCHASE --accept-second-payment-risk
+                                                               # free the offer of a purchase the provider answers NotFound for
 ```
 
 The mock side:
@@ -154,6 +156,15 @@ Otherwise the request is withheld. The local height is only ever used to withhol
 
 An `Expired` answer without a grant closes the purchase: its stage becomes `expired`, and the next `buy` of that offer starts a new purchase. `status` closes it, and so do `buy`, `show` and `resume` when they get that answer before showing the request. The command that closes it starts no new purchase itself.
 
+A `NotFound` answer is not final, and it does not show that the invoice was unpaid. The provider may have lost its records, the node's NodeId may have changed, or the node may reach another provider. The purchase stays as it is and keeps its offer. `status` says so when the invoice's NodeId differs from the node's; once the node's identity is restored, the purchase is followed again. `release PURCHASE --accept-second-payment-risk` frees the offer, and only by that explicit choice:
+- It is refused with exit code 8, and nothing changed, unless all of these hold: the purchase is invoiced and has no grant; its stored invoice is bound to the NodeId the node reports now and still passes the receipt checks against the current configuration, the purchase limit included; and the provider answers NotFound to a `paidsvc_getgrant` that the release sends itself. Nothing changes either when the flag is missing (exit 2, checked before the state is opened), when the stored invoice no longer verifies (exit 6), when the node does not answer (exit 5) or when no purchase matches (exit 7). The provider's answer is not evidence of non-payment.
+- It deletes nothing, requests no invoice and starts no payment. The record keeps every id, its invoice, its stage and its grant field. Its last status becomes `NotFound`, and its note is replaced by one that also keeps the earlier status and note.
+- Only the provider's current answer is consulted. A purchase the provider currently reports as `Underpaid` or `NeedsReconciliation` is never released: the provider holds that record and has seen a payment. A status recorded earlier is not consulted, and `status` overwrites it with each new answer.
+- **What the flag accepts.** By passing `--accept-second-payment-risk` the user accepts that the invoice may have been paid, so a new purchase of the offer may be an additional payment; that the release rests only on the provider's current NotFound, so a status this sidecar recorded earlier, such as `Issued`, `Underpaid` or `PaymentSeen`, neither stops it nor shows in the new purchase's warning (right after the release, the released purchase's note keeps the earlier status and note; a later status answer may replace that note); and that the release settles nothing with the provider. It accepts nothing about another NodeId: a release under another NodeId is refused.
+- The released purchase's payment request is never shown again. `status` and `resume` still follow it. A grant that arrives later is checked against the invoice and this node and, if it passes, installed like any grant. From then on the purchase holds its offer again, and another invoiced purchase of the offer is no longer offered.
+- A new purchase of the offer takes an explicit `buy`. While released purchases of the offer are still invoiced, its payment request comes with a warning that names all of them and says that paying it may be an additional payment.
+- A new invoice whose purchase_id an open purchase already has is rejected, since a provider that lost its records may hand out an id again. A new `buy` then asks for another invoice.
+
 **Grant:** checked like the invoice, plus three things:
 - the service kind, offer, `purchase_id` and `service_params` match the invoice;
 - the entitlement matches the terms;
@@ -163,9 +174,10 @@ A second, different grant for the same purchase is refused, and the first is kep
 
 **State:**
 - One JSON file (format 2). The `request_id` is written before the invoice request goes out.
-- Every write goes to a synced temporary file, which is then renamed over the state file.
+- Every write goes to a synced temporary file, which is then renamed over the state file. The rename is the commit point, and a failed write says which side of it it stopped on. Before the rename: the state file was not replaced. The rename itself failed: whether the file was replaced is not known, so nothing is undone, and the same process saves nothing more until the state is opened again, which reads what the file holds. After the rename, when syncing the directory: the file holds the new state, but it may not survive a crash. All three exit with code 4. Only `release` undoes its change in memory, and only when nothing was written. Other commands stop with the error and keep their change in memory, so a library caller should open the state again rather than go on with the same bridge. A state file named without a directory, such as a bare `state.json`, skips the directory sync. This was reasoned for a local file system; network file systems were not assessed.
 - A lock file stops a second process on the same state.
 - A corrupt or inconsistent state file is refused and left untouched.
+- **Older sidecars cannot read every file.** A sidecar from before `release` refuses a state file that holds a released purchase. It treats the file as corrupt and leaves it untouched, and the refusal covers every purchase in that file. A file without a released purchase is written as before. The format number stays 2; whether to raise it is open.
 
 ### Proposed contract error codes
 
@@ -192,6 +204,8 @@ Zakura answers handler errors with HTTP 200 (`zakura-rpc/src/server/http.rs:180`
 - **A mock grant install is not stream consumption.** `paidsvc_installgrant` on the mock node only records the grant. No node receives or consumes a paid stream.
 - **No wallet result reaches the sidecar.** QR and deep-link wallets return nothing to the caller, so the sidecar cannot detect a lost wallet answer.
 - **The real node side does not exist yet:** the three RPCs, the P2P services, grant persistence in the node, and capability allocation.
+- **`release` settles nothing.** It does not refund, does not prove that an invoice was unpaid, and asks the provider nothing beyond one `paidsvc_getgrant`. If the released invoice was paid, a new purchase of the offer is a second payment. Refunds and reconciliation are outside the sidecar.
+- **Some purchases answered `NotFound` keep their offer blocked.** `release` refuses an invoice bound to another NodeId than the node's current one, since the provider answers NotFound to another NodeId whatever the purchase's state. If the node's identity cannot be restored, that offer stays blocked. A redeemed purchase that the provider answers NotFound for is not covered either: it keeps its offer until the provider reports it expired.
 - **Not in this PR:** a catalogue of signed provider offers, a second service, and spending caps per service kind. Only the per-purchase limit exists.
 
 ### Layout

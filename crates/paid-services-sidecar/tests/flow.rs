@@ -18,7 +18,7 @@ use paid_services_sidecar::bridge::{
     Bridge, BridgeError, Config, CrashPoint, PaymentRequest, PurchaseView,
 };
 use paid_services_sidecar::rpc::{RpcClient, RpcError};
-use paid_services_sidecar::state::{Stage, StateError};
+use paid_services_sidecar::state::{SaveFault, Stage, StateError, StateFile};
 use paid_services_types::codec::{self, Invoice, Network, Terms};
 use paid_services_types::contract;
 use paid_services_types::expiry::LIBRUSTZCASH_DEFAULT;
@@ -132,14 +132,17 @@ fn reopen_at(cfg: &Config) -> Bridge {
     }
 }
 
-/// A provider with the same issuer key that has lost every record of this client. Its only
-/// record belongs to another client, so its purchase ids do not collide with the first
-/// provider's. Returns its issuer, its node and a configuration that points at that node.
-fn provider_without_records(env: &Env) -> (MockIssuer, MockNode, Config) {
+/// A provider with the same issuer key that has lost every record of this client. Its first
+/// `others` records belong to another client, so the purchase ids it hands out next do not
+/// collide with ids this client already holds. Returns its issuer, its node and a
+/// configuration that points at that node.
+fn provider_without_records(env: &Env, others: u8) -> (MockIssuer, MockNode, Config) {
     let issuer = MockIssuer::new(MockParams::default());
-    issuer
-        .request_invoice(OTHER_CLIENT_NODE_ID, KIND, OFFER, [0xee; 16])
-        .unwrap();
+    for n in 0..others {
+        issuer
+            .request_invoice(OTHER_CLIENT_NODE_ID, KIND, OFFER, [0xe0 + n; 16])
+            .unwrap();
+    }
     let node = spawn_node(&issuer, TEST_CLIENT_NODE_ID, true);
     let mut cfg = env.cfg.clone();
     cfg.node_rpc = node.addr;
@@ -1248,7 +1251,7 @@ fn not_found_keeps_an_invoiced_purchase_and_blocks_its_offer() {
     drop(b);
 
     // The provider loses its records: the node now reaches one that does not know the purchase.
-    let (lost, _node, cfg) = provider_without_records(&env);
+    let (lost, _node, cfg) = provider_without_records(&env, 1);
     let mut b = reopen_at(&cfg);
     let s = b.status(None).unwrap().remove(0);
     assert_eq!(s.last_status.as_deref(), Some("NotFound"));
@@ -1273,4 +1276,628 @@ fn not_found_keeps_an_invoiced_purchase_and_blocks_its_offer() {
             &before.grant
         )
     );
+}
+
+fn write_config_at(env: &Env, cfg: &Config, name: &str) -> PathBuf {
+    let path = env.dir.join(name);
+    std::fs::write(&path, serde_json::to_string_pretty(cfg).unwrap()).unwrap();
+    path
+}
+
+fn view_of<'a>(views: &'a [PurchaseView], purchase_id: &str) -> &'a PurchaseView {
+    views
+        .iter()
+        .find(|v| v.purchase_id.as_deref() == Some(purchase_id))
+        .expect("a view of that purchase")
+}
+
+#[test]
+fn release_needs_the_explicit_risk_flag() {
+    let env = env("release-flag");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+    let (_lost, _node, cfg) = provider_without_records(&env, 1);
+    let path = write_config_at(&env, &cfg, "lost.json");
+    let path = path.to_str().unwrap();
+    let before = std::fs::read(&env.cfg.state_file).unwrap();
+
+    let out = cli(&["--config", path, "release", &old]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("--accept-second-payment-risk"));
+    assert!(text(&out.stderr).contains("second payment"));
+    assert_eq!(std::fs::read(&env.cfg.state_file).unwrap(), before);
+    // The flag is checked before the state is opened, so a held lock does not change the code.
+    let mut held = reopen_at(&cfg);
+    let out = cli(&["--config", path, "release", &old]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    // The library refuses the same way.
+    assert!(matches!(
+        held.release(&old, false),
+        Err(BridgeError::Usage(m)) if m.contains("--accept-second-payment-risk")
+    ));
+    assert!(!held.state().purchases[0].released);
+    drop(held);
+
+    let out = cli(&[
+        "--config",
+        path,
+        "release",
+        &old,
+        "--accept-second-payment-risk",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("released after NotFound"));
+    assert!(reopen_at(&cfg).state().purchases[0].released);
+}
+
+#[test]
+fn release_keeps_the_record_and_frees_the_offer() {
+    let env = env("release-frees");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    let before = b.state().purchases[0].clone();
+    drop(b);
+    let (lost, lost_node, cfg) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg);
+    let s = b.status(None).unwrap().remove(0);
+    assert!(
+        s.note
+            .as_deref()
+            .unwrap()
+            .contains("cannot tell lost provider records"),
+        "{:?}",
+        s.note
+    );
+
+    let r = b.release(&old, true).unwrap();
+    assert!(r.released);
+    assert_eq!(r.stage, Stage::Invoiced);
+    assert!(r
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("does not show that the invoice was unpaid"));
+    // Every id, the invoice and the stage are kept; nothing is requested or started.
+    let p = b.state().purchases[0].clone();
+    assert_eq!(
+        (&p.request_id, &p.purchase_id, &p.invoice, &p.grant),
+        (
+            &before.request_id,
+            &before.purchase_id,
+            &before.invoice,
+            &before.grant
+        )
+    );
+    assert_eq!(
+        (&p.service_kind, &p.offer_id),
+        (&before.service_kind, &before.offer_id)
+    );
+    assert_eq!(b.state().purchases.len(), 1);
+    assert_eq!(lost.invoices_created(), 1, "release requests no invoice");
+
+    // The old payment request is never shown again.
+    assert!(withheld(&b.show(&old).unwrap()).contains("released"));
+
+    // A new purchase takes an explicit buy, and its request names the earlier one.
+    let next = b.buy(KIND, OFFER).unwrap();
+    let next_id = next.purchase_id.clone().unwrap();
+    assert_ne!(next_id, old);
+    offered(&next);
+    let warning = next.warning.clone().unwrap();
+    assert!(
+        warning.contains(&old) && warning.contains("additional payment"),
+        "{warning}"
+    );
+    assert_eq!(lost.invoices_created(), 2);
+
+    // After a restart the release holds. `resume` still asks about the released purchase but
+    // never shows its request; the new request is shown again with the same warning.
+    drop(b);
+    let mut b = reopen_at(&cfg);
+    assert!(b.state().purchases[0].released);
+    let asked = lost_node.calls(rpc::GET_GRANT);
+    let views = b.resume().unwrap();
+    assert!(withheld(view_of(&views, &old)).contains("released"));
+    let again = view_of(&views, &next_id);
+    offered(again);
+    assert!(again.warning.as_deref().unwrap().contains(&old));
+    // One poll for the released purchase, one poll and one presenting check for the new one.
+    assert_eq!(lost_node.calls(rpc::GET_GRANT), asked + 3);
+    let followed = b.status(None).unwrap();
+    assert_eq!(
+        followed.len(),
+        2,
+        "status follows the released purchase too"
+    );
+    assert!(view_of(&followed, &old).released);
+    assert!(matches!(
+        b.release(&old, true),
+        Err(BridgeError::Refused(m)) if m.contains("already released")
+    ));
+    assert_eq!(lost.invoices_created(), 2);
+}
+
+#[test]
+fn release_is_refused_after_a_node_identity_change() {
+    let env = env("release-identity");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+
+    // The node's identity changed. Its new NodeId gets NotFound for the old purchase.
+    let other = spawn_node(&env.issuer, OTHER_CLIENT_NODE_ID, true);
+    let mut cfg = env.cfg.clone();
+    cfg.node_rpc = other.addr;
+    let mut b = reopen_at(&cfg);
+    let s = b.status(None).unwrap().remove(0);
+    assert_eq!(s.last_status.as_deref(), Some("NotFound"));
+    let note = s.note.unwrap();
+    assert!(note.contains(&hex::encode(TEST_CLIENT_NODE_ID)), "{note}");
+    assert!(note.contains(&hex::encode(OTHER_CLIENT_NODE_ID)), "{note}");
+    assert!(note.contains("Restore the node's identity"), "{note}");
+
+    let before = std::fs::read(&env.cfg.state_file).unwrap();
+    let asked = other.calls(rpc::GET_GRANT);
+    let err = b.release(&old, true).unwrap_err();
+    assert!(
+        matches!(&err, BridgeError::Refused(m) if m.contains("Restore the node's identity")),
+        "{err}"
+    );
+    assert_eq!(
+        other.calls(rpc::GET_GRANT),
+        asked,
+        "nothing is asked under another NodeId"
+    );
+    assert_eq!(std::fs::read(&env.cfg.state_file).unwrap(), before);
+    let again = b.buy(KIND, OFFER).unwrap();
+    assert_eq!(again.purchase_id.as_deref(), Some(old.as_str()));
+    withheld(&again);
+    drop(b);
+
+    // With the identity restored, the purchase is followed again and offered as before.
+    let mut b = reopen(&env);
+    let s = b.status(None).unwrap().remove(0);
+    assert_eq!(s.last_status.as_deref(), Some("Pending"));
+    let shown = b.buy(KIND, OFFER).unwrap();
+    assert_eq!(shown.purchase_id.as_deref(), Some(old.as_str()));
+    offered(&shown);
+    assert!(shown.note.is_none(), "no stale diagnosis: {:?}", shown.note);
+    assert_eq!(env.issuer.invoices_created(), 1);
+}
+
+#[test]
+fn only_a_not_found_invoiced_purchase_can_be_released() {
+    // Every answer for a purchase the provider knows refuses the release. Underpaid and
+    // NeedsReconciliation are the provider's own record of a payment.
+    for (name, payment, status) in [
+        ("release-pending", None, "Pending"),
+        ("release-seen", Some((None, None, 0)), "PaymentSeen"),
+        (
+            "release-underpaid",
+            Some((Some(1_000), None, 5)),
+            "Underpaid",
+        ),
+        (
+            "release-reconcile",
+            Some((None, Some(0), 5)),
+            "NeedsReconciliation",
+        ),
+    ] {
+        let env = env(name);
+        let mut b = open(&env);
+        let v = b.buy(KIND, OFFER).unwrap();
+        if let Some((amount, expiry, blocks)) = payment {
+            env.issuer.pay(pid_of(&v), amount, expiry).unwrap();
+            env.issuer.mine(blocks).unwrap();
+        }
+        let before = std::fs::read(&env.cfg.state_file).unwrap();
+        let err = b
+            .release(v.purchase_id.as_deref().unwrap(), true)
+            .unwrap_err();
+        assert!(
+            matches!(&err, BridgeError::Refused(m) if m.contains(status)),
+            "{name}: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&env.cfg.state_file).unwrap(),
+            before,
+            "{name}"
+        );
+        assert!(!b.state().purchases[0].released, "{name}");
+    }
+
+    // A purchase with a grant is not invoiced any more.
+    {
+        let env = env("release-granted");
+        let mut b = open(&env);
+        let w = b.buy(KIND, "relay-20").unwrap();
+        pay_and_confirm(&env, pid_of(&w));
+        let redeemed = b.status(Some(w.purchase_id.as_deref().unwrap())).unwrap();
+        assert_eq!(redeemed[0].stage, Stage::Redeemed);
+        let err = b
+            .release(w.purchase_id.as_deref().unwrap(), true)
+            .unwrap_err();
+        assert!(
+            matches!(&err, BridgeError::Refused(m) if m.contains("only an invoiced purchase")),
+            "{err}"
+        );
+    }
+
+    // The stored invoice must still pass the receipt checks, the purchase limit included.
+    let env = env("release-limit");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+    let (_lost, _node, mut cfg) = provider_without_records(&env, 1);
+    cfg.purchase_limit_zat = 1;
+    let mut b = reopen_at(&cfg);
+    let err = b.release(&old, true).unwrap_err();
+    assert!(
+        matches!(&err, BridgeError::Refused(m) if m.contains("current configuration")),
+        "{err}"
+    );
+    assert!(!b.state().purchases[0].released);
+}
+
+#[test]
+fn a_grant_that_arrives_after_a_release_is_installed() {
+    for via_resume in [false, true] {
+        late_grant_after_release(via_resume);
+    }
+}
+
+fn late_grant_after_release(via_resume: bool) {
+    let env = env(&format!("release-late-grant-{via_resume}"));
+    let mut b = open(&env);
+    let v = b.buy(KIND, OFFER).unwrap();
+    let old = v.purchase_id.clone().unwrap();
+    drop(b);
+    let (lost, _lost_node, cfg) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg);
+    b.release(&old, true).unwrap();
+    let next = b.buy(KIND, OFFER).unwrap();
+    let next_id = next.purchase_id.clone().unwrap();
+    offered(&next);
+    drop(b);
+
+    // The first provider is reachable again and still has its record, unpaid so far. The
+    // released request stays withheld.
+    let mut b = reopen(&env);
+    let views = b.status(None).unwrap();
+    assert_eq!(
+        view_of(&views, &old).last_status.as_deref(),
+        Some("Pending")
+    );
+    assert!(withheld(&b.show(&old).unwrap()).contains("released"));
+
+    // The old invoice turns out to be paid. `status` finds the grant, checks it against the
+    // invoice and this node, and installs it.
+    pay_and_confirm(&env, pid_of(&v));
+    let views = if via_resume {
+        b.resume().unwrap()
+    } else {
+        b.status(None).unwrap()
+    };
+    let late = view_of(&views, &old);
+    assert_eq!(late.stage, Stage::Redeemed);
+    assert!(late.released);
+    assert_eq!(env.node.installed_count(), 1);
+    assert!(env.node.installed(pid_of(&v)).is_some());
+
+    // The newer purchase is no longer offered, and `buy` reports the granted one.
+    let shown = b.show(&next_id).unwrap();
+    assert!(
+        withheld(&shown).contains("already has a grant"),
+        "{:?}",
+        shown.payment
+    );
+    let again = b.buy(KIND, OFFER).unwrap();
+    assert_eq!(again.purchase_id.as_deref(), Some(old.as_str()));
+    assert!(again
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("already has a granted purchase"));
+    assert_eq!(env.issuer.invoices_created(), 1);
+    assert_eq!(lost.invoices_created(), 2);
+}
+
+#[test]
+fn release_loses_nothing_when_it_cannot_finish() {
+    let env = env("release-interrupted");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+    let (_lost, lost_node, cfg) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg);
+    b.status(None).unwrap();
+    let before = std::fs::read(&env.cfg.state_file).unwrap();
+
+    // The answer to the release's own getgrant is lost.
+    lost_node.drop_next(rpc::GET_GRANT);
+    let err = b.release(&old, true).unwrap_err();
+    assert!(matches!(err, BridgeError::NodeUnreachable(_)), "{err}");
+    assert_eq!(std::fs::read(&env.cfg.state_file).unwrap(), before);
+    assert!(!b.state().purchases[0].released);
+
+    // The temporary file cannot be written, a real failure before the commit point: the state
+    // file is not replaced and keeps the purchase exactly as it was.
+    std::fs::create_dir(env.cfg.state_file.with_file_name("state.json.tmp")).unwrap();
+    let in_memory = b.state().purchases[0].clone();
+    let err = b.release(&old, true).unwrap_err();
+    assert!(
+        matches!(err, BridgeError::State(StateError::NotSaved { .. })),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&env.cfg.state_file).unwrap(), before);
+    assert_eq!(
+        b.state().purchases[0],
+        in_memory,
+        "nothing is released in memory either"
+    );
+    drop(b);
+    let b = reopen_at(&cfg);
+    assert!(!b.state().purchases[0].released);
+    assert_eq!(
+        b.state().purchases[0].purchase_id.as_deref(),
+        Some(old.as_str())
+    );
+}
+
+#[test]
+fn only_a_released_purchase_is_written_with_the_new_field() {
+    let env = env("release-compat");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+    // A file without a released purchase has no new field, so older sidecars still read it.
+    assert!(!std::fs::read_to_string(&env.cfg.state_file)
+        .unwrap()
+        .contains("released"));
+
+    let (_lost, _node, cfg) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg);
+    b.release(&old, true).unwrap();
+    drop(b);
+    let saved = std::fs::read_to_string(&env.cfg.state_file).unwrap();
+    assert!(saved.contains("\"released\": true"), "{saved}");
+
+    // A released purchase must have been invoiced; anything else is refused as corrupt.
+    let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    for (field, value) in [("stage", json!("rejected")), ("invoice", json!(null))] {
+        let mut bad = state.clone();
+        bad["purchases"][0][field] = value;
+        std::fs::write(&env.cfg.state_file, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let err = Bridge::open(cfg.clone()).err().expect("open must fail");
+        assert!(
+            matches!(err, BridgeError::State(StateError::Corrupt { .. })),
+            "{field}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_new_request_names_every_released_purchase_of_its_offer() {
+    let env = env("release-two");
+    let mut b = open(&env);
+    let first = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+    let (_p2, _n2, cfg2) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg2);
+    b.release(&first, true).unwrap();
+    let second = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+
+    // The second provider loses its records too.
+    let (_p3, _n3, cfg3) = provider_without_records(&env, 2);
+    let mut b = reopen_at(&cfg3);
+    b.release(&second, true).unwrap();
+    let third = b.buy(KIND, OFFER).unwrap();
+    offered(&third);
+    let warning = third.warning.unwrap();
+    assert!(
+        warning.contains(&first) && warning.contains(&second),
+        "{warning}"
+    );
+    assert!(warning.contains("additional payment"), "{warning}");
+}
+
+#[test]
+fn a_reused_purchase_id_is_refused() {
+    let env = env("release-reused-id");
+    let mut b = open(&env);
+    let first = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+
+    // A provider that lost everything hands out ids from the first one again.
+    let fresh = MockIssuer::new(MockParams::default());
+    let node = spawn_node(&fresh, TEST_CLIENT_NODE_ID, true);
+    let mut cfg = env.cfg.clone();
+    cfg.node_rpc = node.addr;
+    let mut b = reopen_at(&cfg);
+    b.release(&first, true).unwrap();
+    let err = b.buy(KIND, OFFER).unwrap_err();
+    assert!(
+        matches!(&err, BridgeError::Rejected(m) if m.contains(&first)),
+        "{err}"
+    );
+    assert_eq!(b.state().purchases[1].stage, Stage::Rejected);
+
+    // The released purchase is untouched, and the next buy gets another id.
+    assert!(b.state().purchases[0].released);
+    assert_eq!(
+        b.state().purchases[0].purchase_id.as_deref(),
+        Some(first.as_str())
+    );
+    let next = b.buy(KIND, OFFER).unwrap();
+    assert_ne!(next.purchase_id.as_deref(), Some(first.as_str()));
+    offered(&next);
+}
+
+#[test]
+fn release_keeps_the_earlier_note() {
+    let env = env("release-earlier-note");
+    let mut b = open(&env);
+    let v = b.buy(KIND, OFFER).unwrap();
+    let old = v.purchase_id.clone().unwrap();
+    // The provider reports Issued without a grant: the only local trace that it saw a payment.
+    pay_and_confirm(&env, pid_of(&v));
+    env.node.set_tamper(Tamper::IssuedWithoutGrant);
+    let s = b.status(None).unwrap().remove(0);
+    assert_eq!(s.last_status.as_deref(), Some("Issued"));
+    let trace = s.note.unwrap();
+    drop(b);
+
+    // After the records are lost, `status` reports NotFound and keeps the stored note.
+    let (_lost, _node, cfg) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg);
+    let s = b.status(None).unwrap().remove(0);
+    assert_eq!(s.last_status.as_deref(), Some("NotFound"));
+    assert_eq!(b.state().purchases[0].note.as_deref(), Some(trace.as_str()));
+    assert!(s.note.unwrap().contains(&trace));
+
+    // The release replaces the note with one that still holds that trace.
+    let note = b.release(&old, true).unwrap().note.unwrap();
+    assert!(note.contains(&trace), "{note}");
+    assert!(note.contains("last provider status was NotFound"), "{note}");
+}
+
+#[test]
+fn a_release_whose_save_fails_before_the_rename_is_undone() {
+    let env = env("release-save-before");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+    let (_lost, _node, cfg) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg);
+    b.status(None).unwrap();
+    let on_disk = std::fs::read(&env.cfg.state_file).unwrap();
+    let in_memory = b.state().clone();
+
+    b.set_save_fault(Some(SaveFault::BeforeRename));
+    let err = b.release(&old, true).unwrap_err();
+    assert!(
+        matches!(err, BridgeError::State(StateError::NotSaved { .. })),
+        "{err}"
+    );
+    assert!(err.to_string().contains("was not replaced"), "{err}");
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(std::fs::read(&env.cfg.state_file).unwrap(), on_disk);
+    assert_eq!(*b.state(), in_memory, "the release is undone in memory");
+    let kept: StateFile = serde_json::from_slice(&on_disk).unwrap();
+    assert_eq!(*b.state(), kept, "memory matches the file that was kept");
+
+    // The same bridge goes on from the old state: the offer is still held, and the next
+    // release completes, once.
+    let again = b.buy(KIND, OFFER).unwrap();
+    assert_eq!(again.purchase_id.as_deref(), Some(old.as_str()));
+    withheld(&again);
+    b.release(&old, true).unwrap();
+    let note = b.state().purchases[0].note.clone().unwrap();
+    assert_eq!(note.matches("Before the release").count(), 1, "{note}");
+    drop(b);
+    assert!(reopen_at(&cfg).state().purchases[0].released);
+}
+
+#[test]
+fn a_release_whose_save_fails_after_the_rename_keeps_the_release() {
+    let env = env("release-save-after");
+    let mut b = open(&env);
+    let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+    drop(b);
+    let (_lost, _node, cfg) = provider_without_records(&env, 1);
+    let mut b = reopen_at(&cfg);
+    b.status(None).unwrap();
+
+    b.set_save_fault(Some(SaveFault::AfterRename));
+    let err = b.release(&old, true).unwrap_err();
+    assert!(
+        matches!(err, BridgeError::State(StateError::NotDurable { .. })),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("whether it survives a crash is unknown"),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 4);
+    // The file holds the release, and memory holds the same state: nothing was undone.
+    let on_disk: StateFile =
+        serde_json::from_slice(&std::fs::read(&env.cfg.state_file).unwrap()).unwrap();
+    assert!(on_disk.purchases[0].released);
+    assert_eq!(on_disk, *b.state());
+
+    // The same bridge does not release again, and it goes on saving: the freed offer can be
+    // bought.
+    assert!(matches!(
+        b.release(&old, true),
+        Err(BridgeError::Refused(m)) if m.contains("already released")
+    ));
+    let next = b.buy(KIND, OFFER).unwrap();
+    offered(&next);
+    assert!(next.warning.as_deref().unwrap().contains(&old));
+    drop(b);
+    let b = reopen_at(&cfg);
+    assert!(b.state().purchases[0].released);
+    assert_eq!(b.state().purchases.len(), 2);
+}
+
+#[test]
+fn a_release_whose_rename_fails_is_not_undone_and_nothing_more_is_saved() {
+    // The rename reports an error either without running or after it replaced the file. The
+    // bridge cannot tell the two apart, so both must behave the same way.
+    for (fault, file_has_release) in [
+        (SaveFault::RenameFails, false),
+        (SaveFault::RenameFailsAfterReplacing, true),
+    ] {
+        let env = env(&format!("release-rename-{file_has_release}"));
+        let mut b = open(&env);
+        let old = b.buy(KIND, OFFER).unwrap().purchase_id.unwrap();
+        drop(b);
+        let (_lost, _node, cfg) = provider_without_records(&env, 1);
+        let mut b = reopen_at(&cfg);
+        b.status(None).unwrap();
+
+        b.set_save_fault(Some(fault));
+        let err = b.release(&old, true).unwrap_err();
+        assert!(
+            matches!(err, BridgeError::State(StateError::RenameFailed { .. })),
+            "{fault:?}: {err}"
+        );
+        assert!(err.to_string().contains("is not known"), "{err}");
+        assert_eq!(err.exit_code(), 4);
+        // Not undone on a guess: memory keeps the release, whatever the file holds.
+        assert!(b.state().purchases[0].released, "{fault:?}");
+        let on_disk: StateFile =
+            serde_json::from_slice(&std::fs::read(&env.cfg.state_file).unwrap()).unwrap();
+        assert_eq!(on_disk.purchases[0].released, file_has_release, "{fault:?}");
+
+        // The same bridge saves nothing more, so the file stays as the rename left it.
+        let before = std::fs::read(&env.cfg.state_file).unwrap();
+        let err = b.buy(KIND, OFFER).unwrap_err();
+        assert!(
+            matches!(err, BridgeError::State(StateError::Unsettled(_))),
+            "{fault:?}: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&env.cfg.state_file).unwrap(),
+            before,
+            "{fault:?}"
+        );
+        drop(b);
+
+        // Opening the state again reads what the file holds, and work goes on from there.
+        let mut b = reopen_at(&cfg);
+        assert_eq!(
+            b.state().purchases[0].released,
+            file_has_release,
+            "{fault:?}"
+        );
+        if file_has_release {
+            offered(&b.buy(KIND, OFFER).unwrap());
+        } else {
+            assert!(b.release(&old, true).unwrap().released);
+        }
+    }
 }
