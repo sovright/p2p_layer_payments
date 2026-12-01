@@ -98,9 +98,11 @@ fn open(env: &Env) -> Bridge {
 }
 
 /// Opens the bridge again after an earlier one on the same state was dropped. Reacquiring the
-/// lock can fail briefly while other tests spawn processes (see
-/// `a_second_process_on_the_same_state_is_locked_out`; the cause is an unverified hypothesis),
-/// so only `Locked` is retried, within a fixed bound.
+/// lock failed now and then during parallel runs. One traced failure, in the reshow test and
+/// absorbed by this retry, coincided with a process another thread was starting.
+/// tests/state_lock.rs reproduces that mechanism on macOS: a child holds a copy of the lock's
+/// descriptor until its exec. The store now unlocks when it is dropped. Earlier failures had
+/// the same symptom but were not traced, so the bounded retry of `Locked` is kept unchanged.
 fn reopen(env: &Env) -> Bridge {
     let start = Instant::now();
     loop {
@@ -702,10 +704,11 @@ fn a_second_process_on_the_same_state_is_locked_out() {
     assert_eq!(env.issuer.invoices_created(), 0);
 
     drop(held);
-    // Lock reacquisition failed intermittently during parallel test runs. Hypothesis, not
-    // verified: another test spawning a process can briefly share the lock file's open file
-    // description before exec closes it. A bridge that spawns child processes could see the
-    // same. Retry only Locked within a fixed bound; other errors fail immediately.
+    // Lock reacquisition failed intermittently during parallel test runs. tests/state_lock.rs
+    // reproduces one mechanism on macOS, a child holding a copy of the lock's descriptor until
+    // its exec, and the store now unlocks when it is dropped. This test's own failures were
+    // not traced, so the bounded retry of Locked is kept unchanged; other errors fail
+    // immediately.
     let start = Instant::now();
     loop {
         match Bridge::open(env.cfg.clone()) {
