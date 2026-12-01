@@ -175,7 +175,7 @@ These are prototype values, defined in `crates/paid-services-types/src/contract.
 | 2 | `ProviderUnreachable` | Kept. The provider may or may not have recorded the request. |
 | 3 | `Rejected` | Final. The provider refused the request, for example with `RequestConflict` or `UnknownService`. |
 | 4 | `InvalidGrant` | `paidsvc_installgrant` only: the node refused the grant. |
-| 9 | mock control | Returned only by the mock node's control methods. |
+| 9 | mock control | Mock node only: its control methods, and an answer the mock cannot build (an encoding failure, or a mock tip too high for an invoice deadline). Kept, like every code but 3. |
 
 Only code 3 ends a purchase. Every other error answer leaves the purchase in `requested` with its request_id, and so does a missing answer. That covers codes the sidecar does not recognise and standard JSON-RPC codes. `resume`, or the next `buy` for the same offer, retries the same request. A new request_id is never created for it.
 

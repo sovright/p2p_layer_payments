@@ -4,7 +4,7 @@
 //! authentication. They are proposals, not Zakura RPCs. Its client identity is a configured
 //! value standing in for the TLS-proven NodeId of a real P2P session, so a `NotFound` for
 //! another NodeId tests this mock contract only, not real P2P authentication. A mock
-//! `setgrant` install does not show that a node consumes a stream.
+//! `paidsvc_installgrant` install does not show that a node consumes a stream.
 //!
 //! Heights, prices, confirmation counts and margins here are test data, not proposals.
 //! Mock destinations are synthetic testnet addresses whose Orchard receiver deliberately holds
@@ -178,15 +178,19 @@ pub enum MockError {
     /// A signed object could not be encoded.
     #[error("encoding failed: {0}")]
     Encode(codec::CodecError),
+    /// The requested mock height exceeds the representable range.
+    #[error("mock chain height overflow")]
+    HeightOverflow,
 }
 
 impl MockError {
     fn code(&self) -> i64 {
         match self {
             MockError::RequestConflict | MockError::UnknownService(_) => CODE_REJECTED,
-            MockError::UnknownPurchase | MockError::AlreadyPaid | MockError::Encode(_) => {
-                CODE_MOCK_CONTROL
-            }
+            MockError::UnknownPurchase
+            | MockError::AlreadyPaid
+            | MockError::Encode(_)
+            | MockError::HeightOverflow => CODE_MOCK_CONTROL,
         }
     }
 
@@ -389,11 +393,11 @@ impl MockIssuer {
     }
 
     /// Mines `blocks` blocks and issues due grants. Returns the new tip.
-    pub fn mine(&self, blocks: u32) -> u32 {
+    pub fn mine(&self, blocks: u32) -> Result<u32, MockError> {
         let mut s = self.lock();
-        s.tip += blocks;
+        s.tip = s.tip.checked_add(blocks).ok_or(MockError::HeightOverflow)?;
         s.issue_due();
-        s.tip
+        Ok(s.tip)
     }
 
     /// Idempotent per (client NodeId, request_id): the same answer bytes every time.
@@ -419,6 +423,10 @@ impl MockIssuer {
             .find(|o| o.service_kind == service_kind && o.offer_id == offer_id)
             .cloned()
             .ok_or_else(|| MockError::UnknownService(format!("{service_kind} {offer_id}")))?;
+        let deadline_height = s
+            .tip
+            .checked_add(s.params.deadline_margin)
+            .ok_or(MockError::HeightOverflow)?;
         let index = s.records.len() as u64;
         let mut purchase_id = *b"mockpid:\0\0\0\0\0\0\0\0";
         purchase_id[8..].copy_from_slice(&index.to_be_bytes());
@@ -433,7 +441,7 @@ impl MockIssuer {
             amount_zat: offer.price_zat,
             destination: mock_destination(s.params.network, index),
             memo: format!("psb-mock {}", hex::encode(purchase_id)).into_bytes(),
-            deadline_height: s.tip + s.params.deadline_margin,
+            deadline_height,
             confirmations: s.params.confirmations,
             terms: offer.terms,
             service_params: offer.service_params,
@@ -478,16 +486,17 @@ impl MockIssuer {
         let wallet_expiry = LIBRUSTZCASH_DEFAULT
             .expiry_for_tip(s.params.network, s.tip)
             .unwrap_or(0);
-        s.tip += 1;
-        let tip = s.tip;
-        let r = s
+        let i = s
             .records
-            .iter_mut()
-            .find(|r| r.invoice.purchase_id == purchase_id)
+            .iter()
+            .position(|r| r.invoice.purchase_id == purchase_id)
             .ok_or(MockError::UnknownPurchase)?;
-        if r.payment.is_some() {
+        if s.records[i].payment.is_some() {
             return Err(MockError::AlreadyPaid);
         }
+        let tip = s.tip.checked_add(1).ok_or(MockError::HeightOverflow)?;
+        s.tip = tip;
+        let r = &mut s.records[i];
         r.payment = Some(Payment {
             amount_zat: amount_zat.unwrap_or(r.invoice.amount_zat),
             included_height: tip,
@@ -735,7 +744,9 @@ impl MockNode {
                 let expiry = params
                     .get("expiry_height")
                     .and_then(Value::as_u64)
-                    .map(|h| h as u32);
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| (-32602, "expiry_height is out of range".to_string()))?;
                 let height = self
                     .issuer
                     .pay(purchase_id, amount, expiry)
@@ -747,7 +758,13 @@ impl MockNode {
                     .get("blocks")
                     .and_then(Value::as_u64)
                     .ok_or((-32602, "missing blocks".to_string()))?;
-                Ok(json!({"tip": self.issuer.mine(blocks as u32)}))
+                let blocks = u32::try_from(blocks)
+                    .map_err(|_| (-32602, "blocks is out of range".to_string()))?;
+                let tip = self
+                    .issuer
+                    .mine(blocks)
+                    .map_err(|e| (e.code(), e.message()))?;
+                Ok(json!({"tip": tip}))
             }
             "mock_drop_next" => {
                 self.drop_next(&str_param("method")?);
