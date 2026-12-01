@@ -31,7 +31,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::rpc::{RpcClient, RpcError};
-use crate::state::{Purchase, Stage, StateError, StateFile, StateStore};
+use crate::state::{Purchase, SaveFault, Stage, StateError, StateFile, StateStore};
 
 /// The sidecar configuration (see [`paid_services_types::config::SidecarConfig`]).
 pub use paid_services_types::config::SidecarConfig as Config;
@@ -108,6 +108,9 @@ pub enum BridgeError {
     /// No purchase matches.
     #[error("not found: {0}")]
     NotFound(String),
+    /// The command was refused for this purchase, and nothing was changed.
+    #[error("refused: {0}")]
+    Refused(String),
     /// The test hook stopped the command.
     #[error("simulated crash after {0:?}")]
     SimulatedCrash(CrashPoint),
@@ -123,6 +126,7 @@ impl BridgeError {
             BridgeError::NodeUnreachable(_) | BridgeError::Node(_) | BridgeError::Retryable(_) => 5,
             BridgeError::Rejected(_) => 6,
             BridgeError::NotFound(_) => 7,
+            BridgeError::Refused(_) => 8,
             BridgeError::SimulatedCrash(_) => 86,
         }
     }
@@ -180,7 +184,25 @@ pub struct PurchaseView {
     pub output: Option<String>,
     /// A note about the last step.
     pub note: Option<String>,
+    /// The user released this purchase after the provider answered NotFound.
+    pub released: bool,
+    /// A warning to show before the payment request, for example about the earlier released
+    /// purchases of the same offer.
+    pub warning: Option<String>,
 }
+
+/// What `release` asks the user to accept, shown when the flag is missing.
+pub const RELEASE_RISK: &str = "release frees the offer of a purchase whose payment is unknown. \
+NotFound does not show that the invoice was unpaid: if it was paid, a new purchase of the offer \
+is a second payment. Of the provider's statuses, the release looks only at its current answer: \
+a status this sidecar recorded earlier, such as Issued, Underpaid or PaymentSeen, is not checked and does not \
+stop it. Pass --accept-second-payment-risk to release it; nothing was changed";
+
+const RELEASED_NOTE: &str = "released after the provider answered NotFound for this node. That \
+does not show that the invoice was unpaid. Its payment request is never shown again; `status` \
+and `resume` still follow it, and a grant that arrives later is still checked and, if it \
+passes, installed. If you paid this invoice, keep this record: a new purchase of this offer \
+needs its own payment";
 
 /// Random bytes from the operating system's generator.
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], rand_core::Error> {
@@ -231,6 +253,9 @@ pub struct Bridge {
     state: StateFile,
     node_id: Option<[u8; 32]>,
     crash: Option<CrashPoint>,
+    save_fault: Option<SaveFault>,
+    /// An earlier save ended with an unknown outcome; nothing more is saved.
+    unsettled: bool,
     profile: WalletExpiryProfile,
 }
 
@@ -267,8 +292,15 @@ impl Bridge {
             state,
             node_id: None,
             crash: None,
+            save_fault: None,
+            unsettled: false,
             profile,
         })
+    }
+
+    /// Test hook: make the next state write fail at `fault`. It applies to one write only.
+    pub fn set_save_fault(&mut self, fault: Option<SaveFault>) {
+        self.save_fault = fault;
     }
 
     /// Test hook: stop after the given state write.
@@ -312,7 +344,36 @@ impl Bridge {
             entitlement,
             output: p.output.clone(),
             note: p.note.clone(),
+            released: p.released,
+            warning: None,
         }
+    }
+
+    /// The other purchases of the same service kind and offer.
+    fn siblings(&self, idx: usize) -> impl Iterator<Item = (usize, &Purchase)> + '_ {
+        let p = &self.state.purchases[idx];
+        let (kind, offer) = (p.service_kind.clone(), p.offer_id.clone());
+        self.state
+            .purchases
+            .iter()
+            .enumerate()
+            .filter(move |(i, s)| *i != idx && s.service_kind == kind && s.offer_id == offer)
+    }
+
+    /// Another purchase of this offer that holds it with a grant, for example a released
+    /// purchase whose grant arrived later.
+    fn granted_sibling(&self, idx: usize) -> Option<String> {
+        self.siblings(idx)
+            .find(|(i, s)| self.holds_offer(*i) && s.grant.is_some())
+            .map(|(_, s)| s.purchase_id.clone().unwrap_or_default())
+    }
+
+    /// Every released purchase of this offer that is still waiting at `invoiced`.
+    fn released_siblings(&self, idx: usize) -> Vec<String> {
+        self.siblings(idx)
+            .filter(|(_, s)| s.released && s.stage == Stage::Invoiced)
+            .map(|(_, s)| s.purchase_id.clone().unwrap_or_default())
+            .collect()
     }
 
     fn view_note(&self, idx: usize, note: String) -> PurchaseView {
@@ -325,8 +386,21 @@ impl Bridge {
         self.view(idx, Some(PaymentRequest::Withheld(reason.into())))
     }
 
+    /// Saves the whole state. After a save whose rename failed, the file's content is not
+    /// known, so this bridge saves nothing more: it neither undoes nor repeats that save, and
+    /// a later open reads what the file holds.
     fn persist(&mut self, point: Option<CrashPoint>) -> Result<(), BridgeError> {
-        self.store.save(&self.state)?;
+        if self.unsettled {
+            return Err(StateError::Unsettled(self.store.path().to_path_buf()).into());
+        }
+        match self.store.save_with(&self.state, self.save_fault.take()) {
+            Ok(()) => {}
+            Err(e @ StateError::RenameFailed { .. }) => {
+                self.unsettled = true;
+                return Err(e.into());
+            }
+            Err(e) => return Err(e.into()),
+        }
         match point {
             Some(p) if self.crash == Some(p) => Err(BridgeError::SimulatedCrash(p)),
             _ => Ok(()),
@@ -396,6 +470,13 @@ impl Bridge {
             }
             stage => stage.is_open(),
         }
+    }
+
+    /// Whether this purchase keeps `buy` from starting another purchase of its offer: an open
+    /// purchase does, except a released one that is still waiting at `invoiced`.
+    fn holds_offer(&self, idx: usize) -> bool {
+        let p = &self.state.purchases[idx];
+        self.is_open(idx) && !(p.released && p.stage == Stage::Invoiced)
     }
 
     fn find(&self, which: &str) -> Result<usize, BridgeError> {
@@ -487,7 +568,7 @@ impl Bridge {
             .next_back();
         if let Some(idx) = (0..self.state.purchases.len()).find(|&i| {
             let p = &self.state.purchases[i];
-            p.service_kind == service_kind && p.offer_id == offer_id && self.is_open(i)
+            p.service_kind == service_kind && p.offer_id == offer_id && self.holds_offer(i)
         }) {
             return match self.state.purchases[idx].stage {
                 Stage::Requested => self
@@ -515,6 +596,7 @@ impl Bridge {
             grant: None,
             output: None,
             note: None,
+            released: false,
         });
         let idx = self.state.purchases.len() - 1;
         self.persist(Some(CrashPoint::AfterRequested))?;
@@ -605,6 +687,23 @@ impl Bridge {
         if let Err(e) = adapter.check_invoice(&inv) {
             return self.reject(idx, format!("invoice rejected by the service adapter: {e}"));
         }
+        // A provider that lost its records may hand out a purchase_id again. Two open
+        // purchases with one id could not be told apart, and a grant for one would pass the
+        // checks of the other, so the new invoice is refused. Retrying the same request_id
+        // would only return the same invoice.
+        let pid_hex = hex::encode(purchase_id);
+        if let Some(other) = self.state.purchases.iter().enumerate().find(|(i, p)| {
+            *i != idx && self.is_open(*i) && p.purchase_id.as_deref() == Some(pid_hex.as_str())
+        }) {
+            let other = other.1.request_id.clone();
+            return self.reject(
+                idx,
+                format!(
+                    "invoice rejected: the provider gave purchase_id {pid_hex}, which the open \
+                     purchase with request {other} already has"
+                ),
+            );
+        }
         {
             let p = &mut self.state.purchases[idx];
             p.purchase_id = Some(hex::encode(purchase_id));
@@ -653,6 +752,25 @@ impl Bridge {
     /// open. Otherwise it is withheld. An Expired answer without a grant also closes the
     /// purchase, as `status` does, so `buy`, `show` and `resume` can close it too.
     fn present(&mut self, idx: usize, reshown: bool) -> Result<PurchaseView, BridgeError> {
+        // A released purchase is never offered again, whatever the provider says now.
+        if self.state.purchases[idx].released {
+            return Ok(self.withheld(
+                idx,
+                "this purchase was released after the provider answered NotFound; its payment \
+                 request is never shown again. `status` still follows it",
+            ));
+        }
+        // Only after a release can two purchases of one offer be open; once one holds a
+        // grant, the other is not offered.
+        if let Some(other) = self.granted_sibling(idx) {
+            return Ok(self.withheld(
+                idx,
+                format!(
+                    "another purchase of this offer, {other}, already has a grant; no payment \
+                     request shown"
+                ),
+            ));
+        }
         let inv = self.stored_invoice(idx)?;
         if let Err(reason) = self.recheck_invoice(idx, &inv) {
             return Ok(self.withheld(
@@ -703,6 +821,16 @@ impl Bridge {
                      no payment request shown. Run `status` to follow it",
                 ))
             }
+            PurchaseStatus::NotFound => {
+                return Ok(self.withheld(
+                    idx,
+                    "purchase status is NotFound: the provider does not know this purchase for \
+                     this node. That does not show that it was unpaid: if you paid this request, \
+                     do not pay again. No payment request shown. Run `status` for a diagnosis; \
+                     `release PURCHASE --accept-second-payment-risk` frees the offer and keeps \
+                     this record",
+                ))
+            }
             _ => {
                 return Ok(self.withheld(
                     idx,
@@ -731,7 +859,18 @@ impl Bridge {
                 }
             }
         };
-        Ok(self.view(idx, Some(payment)))
+        let offered = matches!(payment, PaymentRequest::Offered { .. });
+        let mut view = self.view(idx, Some(payment));
+        let released = self.released_siblings(idx);
+        if offered && !released.is_empty() {
+            view.warning = Some(format!(
+                "earlier purchases of this offer were released after NotFound, and whether they \
+                 were paid is unknown: {}. If you paid any of them, paying this request is an \
+                 additional payment",
+                released.join(", ")
+            ));
+        }
+        Ok(view)
     }
 
     /// The offer window: a request is offered only while a wallet following the configured
@@ -857,11 +996,54 @@ impl Bridge {
                 self.set_note(idx, Some("unknown provider status; ignored".into()))?;
                 Ok(self.view(idx, None))
             }
+            // NotFound is not final: the purchase and its records stay as they are. The
+            // diagnosis is reported, not stored, so a stored note is kept and no diagnosis
+            // outlives the answer it describes.
+            (PurchaseStatus::NotFound, _) => {
+                self.persist(None)?;
+                let note = self.not_found_note(idx, &inv, &exp);
+                Ok(self.view_note(idx, note))
+            }
             _ => {
                 self.persist(None)?;
                 Ok(self.view(idx, None))
             }
         }
+    }
+
+    /// What a NotFound answer can and cannot tell. The invoice names the client NodeId it was
+    /// issued to, so a changed node identity is detected here; lost provider records and a
+    /// node that reaches another provider look the same.
+    fn not_found_note(&self, idx: usize, inv: &Invoice, exp: &Expectations) -> String {
+        if inv.client_node_id != exp.client_node_id {
+            return format!(
+                "the provider does not know this purchase for this node: the invoice is bound to \
+                 NodeId {}, and the node now reports {}. A provider answers NotFound to another \
+                 NodeId, so this says nothing about the purchase. Restore the node's identity and \
+                 the purchase is followed again. Nothing was changed",
+                hex::encode(inv.client_node_id),
+                hex::encode(exp.client_node_id)
+            );
+        }
+        let p = &self.state.purchases[idx];
+        let mut note = "the provider does not know this purchase for this node. The sidecar \
+                        cannot tell lost provider records from a node that reaches another \
+                        provider, and NotFound does not show that the invoice was unpaid. \
+                        Nothing was changed"
+            .to_string();
+        if p.released {
+            note.push_str("; this purchase was released and is still followed");
+        } else if p.stage == Stage::Invoiced && p.grant.is_none() {
+            note.push_str(
+                ". If the stored invoice still matches the configuration, `release PURCHASE \
+                 --accept-second-payment-risk` frees its offer for a new purchase; this record \
+                 is kept and still followed",
+            );
+        }
+        if let Some(stored) = &p.note {
+            note.push_str(&format!(". Stored note: {stored}"));
+        }
+        note
     }
 
     fn accept_grant(
@@ -1158,6 +1340,115 @@ impl Bridge {
             }
         }
         Ok(out)
+    }
+
+    /// Frees the offer of an invoiced purchase that the provider answers NotFound for, at the
+    /// user's explicit request.
+    ///
+    /// The purchase keeps its ids, invoice, stage and grant field, and `status` and `resume`
+    /// still follow it, so a grant that arrives later is still checked and, if it passes,
+    /// installed. Its last status becomes NotFound, and its note is replaced by one that also
+    /// keeps the earlier status and note. Its payment request is never shown again. Nothing
+    /// else is started: no invoice request, no payment.
+    ///
+    /// Refused, with nothing changed, unless all of these hold: the risk is accepted; the
+    /// purchase is invoiced, without a grant and not yet released; its stored invoice still
+    /// verifies, is bound to the NodeId the node reports now, and passes the receipt checks
+    /// against the current configuration (limit included); and the provider answers NotFound
+    /// to a `paidsvc_getgrant` sent in this command. That answer is not evidence that the
+    /// invoice was unpaid; it only shows that the provider does not know the purchase for this
+    /// node. Only the provider's current answer is consulted, not an earlier recorded status.
+    pub fn release(
+        &mut self,
+        which: &str,
+        accept_second_payment_risk: bool,
+    ) -> Result<PurchaseView, BridgeError> {
+        if !accept_second_payment_risk {
+            return Err(BridgeError::Usage(RELEASE_RISK.into()));
+        }
+        let idx = self.find(which)?;
+        {
+            let p = &self.state.purchases[idx];
+            if p.released {
+                return Err(BridgeError::Refused(
+                    "this purchase was already released; nothing was changed".into(),
+                ));
+            }
+            if p.stage != Stage::Invoiced || p.grant.is_some() {
+                return Err(BridgeError::Refused(format!(
+                    "only an invoiced purchase without a grant can be released, and this one is \
+                     {}; nothing was changed",
+                    p.stage.as_str()
+                )));
+            }
+        }
+        let inv = self.stored_invoice(idx)?;
+        // Read the node's NodeId again: a NotFound for another NodeId says nothing about
+        // this purchase, and the identity may have been restored since it was cached. The CLI
+        // runs one command per process and reads it fresh anyway; this covers a long-lived
+        // caller of the library.
+        self.node_id = None;
+        let node = self.node_id()?;
+        if inv.client_node_id != node {
+            return Err(BridgeError::Refused(format!(
+                "the invoice is bound to NodeId {}, but the node now reports {}. A provider \
+                 answers NotFound to another NodeId, so its answer says nothing about this \
+                 purchase. Restore the node's identity and run `status`; nothing was changed",
+                hex::encode(inv.client_node_id),
+                hex::encode(node)
+            )));
+        }
+        if let Err(reason) = self.recheck_invoice(idx, &inv) {
+            return Err(BridgeError::Refused(format!(
+                "the stored invoice does not match the current configuration ({reason}); \
+                 nothing was changed"
+            )));
+        }
+        let answer: GetGrantResult = self
+            .call(
+                rpc::GET_GRANT,
+                &GetGrantParams {
+                    purchase_id: hex::encode(inv.purchase_id),
+                },
+            )
+            .map_err(|e| node_error(rpc::GET_GRANT, e))?;
+        if answer.status != PurchaseStatus::NotFound {
+            return Err(BridgeError::Refused(format!(
+                "the provider now reports {}; only a purchase it answers NotFound for can be \
+                 released. Run `status`; nothing was changed",
+                status_name(answer.status)
+            )));
+        }
+        // The status and note this record held before stay in the new note, so a trace such as
+        // an earlier Issued answer whose grant failed its checks is not lost.
+        let p = &mut self.state.purchases[idx];
+        let earlier = (p.last_status.clone(), p.note.clone());
+        let mut note = RELEASED_NOTE.to_string();
+        note.push_str(&format!(
+            ". Before the release, the last provider status was {}",
+            earlier.0.as_deref().unwrap_or("not recorded")
+        ));
+        if let Some(n) = &earlier.1 {
+            note.push_str(&format!(" and the note was: {n}"));
+        }
+        p.released = true;
+        p.last_status = Some(status_name(answer.status));
+        p.note = Some(note);
+        match self.persist(None) {
+            Ok(()) => Ok(self.view(idx, None)),
+            // Nothing was written by this call: the save stopped before the rename, or was
+            // refused after an earlier unknown outcome. The release is undone in memory too.
+            Err(e @ BridgeError::State(StateError::NotSaved { .. } | StateError::Unsettled(_))) => {
+                let p = &mut self.state.purchases[idx];
+                p.released = false;
+                (p.last_status, p.note) = earlier;
+                Err(e)
+            }
+            // NotDurable: the file holds the release, so memory keeps it too. RenameFailed:
+            // whether the file holds it is not known, so it is not undone on a guess, and the
+            // bridge saves nothing more. In neither case is the save repeated.
+            Err(e) => Err(e),
+        }
     }
 
     /// Shows the payment request of an invoiced purchase again, under the same rules as `buy`.

@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::{value_parser, Arg, ArgMatches, Command};
+use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use paid_services_sidecar::bridge::{
-    load_config, Bridge, BridgeError, PaymentRequest, PurchaseView, SIMULATION_NOTICE,
+    load_config, Bridge, BridgeError, PaymentRequest, PurchaseView, RELEASE_RISK, SIMULATION_NOTICE,
 };
 use paid_services_sidecar::state::Stage;
 use paid_services_types::codec::Entitlement;
@@ -57,6 +57,20 @@ fn cli() -> Command {
                 .about("Show a still-pending payment request again")
                 .arg(purchase().required(true)),
         )
+        .subcommand(
+            Command::new("release")
+                .about(
+                    "Free the offer of an invoiced purchase the provider answers NotFound for. \
+                     The record is kept and still followed; whether it was paid stays unknown",
+                )
+                .arg(purchase().required(true))
+                .arg(
+                    Arg::new("accept-second-payment-risk")
+                        .long("accept-second-payment-risk")
+                        .action(ArgAction::SetTrue)
+                        .help("Accept that the invoice may have been paid and a new purchase of the offer may be an additional payment; of the provider's statuses, only its current answer is checked"),
+                ),
+        )
 }
 
 fn main() {
@@ -70,6 +84,12 @@ fn run(matches: &ArgMatches) -> i32 {
     let Some(config_path) = matches.get_one::<PathBuf>("config") else {
         return fail(&BridgeError::Usage("--config is required".into()));
     };
+    // Refused before the state lock is taken, so a missing flag always exits with code 2.
+    if let Some(("release", m)) = matches.subcommand() {
+        if !m.get_flag("accept-second-payment-risk") {
+            return fail(&BridgeError::Usage(RELEASE_RISK.into()));
+        }
+    }
     let cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(e) => return fail(&e),
@@ -91,6 +111,12 @@ fn run(matches: &ArgMatches) -> i32 {
         Some(("show", m)) => match arg(m, "purchase") {
             Some(which) => bridge.show(&which).map(|v| vec![v]),
             None => Err(BridgeError::Usage("show needs a PURCHASE".into())),
+        },
+        Some(("release", m)) => match arg(m, "purchase") {
+            Some(which) => bridge
+                .release(&which, m.get_flag("accept-second-payment-risk"))
+                .map(|v| vec![v]),
+            None => Err(BridgeError::Usage("release needs a PURCHASE".into())),
         },
         _ => Err(BridgeError::Usage("unknown command".into())),
     };
@@ -139,6 +165,17 @@ fn print_view(v: &PurchaseView) {
         v.stage.as_str(),
         v.last_status.as_deref().unwrap_or("-")
     );
+    match (v.released, v.stage) {
+        (true, Stage::Invoiced) => println!(
+            "  released after NotFound: whether it was paid is unknown, and its payment request is \
+never shown again"
+        ),
+        (true, _) => println!("  released earlier after NotFound"),
+        (false, _) => {}
+    }
+    if let Some(w) = &v.warning {
+        println!("  WARNING: {w}");
+    }
     match &v.payment {
         Some(PaymentRequest::Offered {
             uri,

@@ -2,7 +2,8 @@
 //!
 //! A request_id is written before the invoice request goes out, so a lost answer or a crash
 //! is always retried with the same request_id. Nothing here deletes files: a write replaces
-//! the state file by renaming a fully written and synced temporary file over it.
+//! the state file by renaming a fully written and synced temporary file over it. The rename is
+//! the commit point; see [`StateStore::save`] for what an error before or after it means.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -97,6 +98,12 @@ pub struct Purchase {
     /// A note about the last step.
     #[serde(default)]
     pub note: Option<String>,
+    /// The user released this purchase after the provider answered NotFound. It keeps its
+    /// ids, invoice and stage and is still followed, but while it is invoiced it no longer
+    /// holds its offer, and its payment request is never shown again. Written only when set,
+    /// so a file without a released purchase stays readable by older sidecars.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,9 +139,55 @@ pub enum StateError {
         /// What is wrong with it.
         reason: String,
     },
-    /// An I/O error.
+    /// An I/O error outside a save, for example while taking the lock or reading the file.
     #[error("state file error: {0}")]
     Io(String),
+    /// A save failed before it tried the rename: the state file was not replaced. It holds
+    /// what it held before this save, or does not exist yet.
+    #[error("state file {} was not replaced ({reason}); it holds what it held before this save", path.display())]
+    NotSaved {
+        /// The state file.
+        path: PathBuf,
+        /// What failed.
+        reason: String,
+    },
+    /// The rename itself returned an error, so whether the state file now holds the new state
+    /// is not known. rename(2) is expected to replace a file atomically or not at all on a
+    /// local file system, but this code does not verify that, so nothing is assumed.
+    #[error("state file {}: the rename failed ({reason}), so whether the file now holds the new state is not known. Nothing was undone; open the state again to see what the file holds", path.display())]
+    RenameFailed {
+        /// The state file.
+        path: PathBuf,
+        /// What failed.
+        reason: String,
+    },
+    /// The rename succeeded, so the state file holds the new state, but syncing its directory
+    /// failed. Whether the new state survives a crash or power loss is unknown.
+    #[error("state file {} holds the new state, but syncing its directory failed ({reason}); whether it survives a crash is unknown", path.display())]
+    NotDurable {
+        /// The state file.
+        path: PathBuf,
+        /// What failed.
+        reason: String,
+    },
+    /// An earlier save ended in [`StateError::RenameFailed`], so nothing more is saved until
+    /// the state is opened again.
+    #[error("an earlier save to {} ended with an unknown outcome; nothing more is saved until the state is opened again", .0.display())]
+    Unsettled(PathBuf),
+}
+
+/// A test hook: where [`StateStore::save_with`] fails on purpose. The faults at and after the
+/// rename replace the result of the real call; the one before it skips the rename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveFault {
+    /// Before the rename, after the temporary file was written and synced.
+    BeforeRename,
+    /// The rename reports an error and does not run.
+    RenameFails,
+    /// The rename runs and replaces the file, then reports an error anyway.
+    RenameFailsAfterReplacing,
+    /// The rename succeeds; the directory sync runs and then reports an error.
+    AfterRename,
 }
 
 /// The lock file next to a state file.
@@ -190,26 +243,76 @@ impl StateStore {
     }
 
     /// Writes the whole state: temporary file, fsync, rename over the state file, fsync dir.
+    ///
+    /// The rename is the commit point, and an error says which side of it the save stopped on:
+    /// - [`StateError::NotSaved`]: before the rename was tried. The state file was not
+    ///   replaced. A partly or fully written temporary file may be left behind; this code never
+    ///   reads it, and the next save that can open it truncates it.
+    /// - [`StateError::RenameFailed`]: the rename itself failed. Whether the file was replaced
+    ///   is not known.
+    /// - [`StateError::NotDurable`]: after the rename. The file holds the new state, but it may
+    ///   not survive a crash.
+    ///
+    /// A state path without a directory part, such as a bare `state.json`, skips the directory
+    /// sync, as before. This was reasoned for a local file system; network file systems were
+    /// not assessed.
     pub fn save(&self, state: &StateFile) -> Result<(), StateError> {
-        let io = |e: std::io::Error| StateError::Io(format!("{}: {e}", self.path.display()));
+        self.save_with(state, None)
+    }
+
+    /// [`save`](Self::save), failing on purpose at `fault`. A test hook.
+    pub fn save_with(&self, state: &StateFile, fault: Option<SaveFault>) -> Result<(), StateError> {
+        let not_saved = |reason: String| StateError::NotSaved {
+            path: self.path.clone(),
+            reason,
+        };
         let tmp = sibling(&self.path, ".tmp");
-        let mut bytes =
-            serde_json::to_vec_pretty(state).map_err(|e| StateError::Io(e.to_string()))?;
+        let tmp_err = |e: std::io::Error| not_saved(format!("{}: {e}", tmp.display()));
+        let mut bytes = serde_json::to_vec_pretty(state).map_err(|e| not_saved(e.to_string()))?;
         bytes.push(b'\n');
         let mut f = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .open(&tmp)
-            .map_err(io)?;
-        f.write_all(&bytes).map_err(io)?;
-        f.sync_all().map_err(io)?;
+            .map_err(tmp_err)?;
+        f.write_all(&bytes).map_err(tmp_err)?;
+        f.sync_all().map_err(tmp_err)?;
         drop(f);
-        fs::rename(&tmp, &self.path).map_err(io)?;
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+        if fault == Some(SaveFault::BeforeRename) {
+            return Err(not_saved("injected failure before the rename".into()));
         }
-        Ok(())
+        let renamed = match fault {
+            Some(SaveFault::RenameFails) => Err(std::io::Error::other(
+                "injected rename failure; nothing was renamed",
+            )),
+            _ => fs::rename(&tmp, &self.path),
+        };
+        let renamed = match (renamed, fault) {
+            (Ok(()), Some(SaveFault::RenameFailsAfterReplacing)) => Err(std::io::Error::other(
+                "injected rename failure after the file was replaced",
+            )),
+            (r, _) => r,
+        };
+        renamed.map_err(|e| StateError::RenameFailed {
+            path: self.path.clone(),
+            reason: e.to_string(),
+        })?;
+        // Commit point: from here on the state file holds the new state.
+        let synced = match self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) => File::open(dir).and_then(|d| d.sync_all()),
+            None => Ok(()),
+        };
+        let synced = match (synced, fault) {
+            (Ok(()), Some(SaveFault::AfterRename)) => Err(std::io::Error::other(
+                "injected failure of the directory sync",
+            )),
+            (r, _) => r,
+        };
+        synced.map_err(|e| StateError::NotDurable {
+            path: self.path.clone(),
+            reason: e.to_string(),
+        })
     }
 }
 
@@ -258,6 +361,17 @@ fn validate(p: &Purchase) -> Result<(), String> {
     ] {
         if let Some(h) = field {
             hex_bytes(h).map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    if p.released {
+        if matches!(p.stage, Stage::Requested | Stage::Rejected) {
+            return Err(format!(
+                "a released purchase at stage {}, which was never invoiced",
+                p.stage.as_str()
+            ));
+        }
+        if p.invoice.is_none() || p.purchase_id.is_none() {
+            return Err("a released purchase without its invoice or purchase_id".into());
         }
     }
     let needs = |cond: bool, what: &str| {
