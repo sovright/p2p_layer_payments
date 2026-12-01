@@ -116,6 +116,36 @@ fn reopen(env: &Env) -> Bridge {
     }
 }
 
+/// [`reopen`] with another configuration of the same state, for example another node.
+fn reopen_at(cfg: &Config) -> Bridge {
+    let start = Instant::now();
+    loop {
+        match Bridge::open(cfg.clone()) {
+            Ok(b) => return b,
+            Err(BridgeError::State(StateError::Locked(_)))
+                if start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => panic!("the bridge did not open again: {e}"),
+        }
+    }
+}
+
+/// A provider with the same issuer key that has lost every record of this client. Its only
+/// record belongs to another client, so its purchase ids do not collide with the first
+/// provider's. Returns its issuer, its node and a configuration that points at that node.
+fn provider_without_records(env: &Env) -> (MockIssuer, MockNode, Config) {
+    let issuer = MockIssuer::new(MockParams::default());
+    issuer
+        .request_invoice(OTHER_CLIENT_NODE_ID, KIND, OFFER, [0xee; 16])
+        .unwrap();
+    let node = spawn_node(&issuer, TEST_CLIENT_NODE_ID, true);
+    let mut cfg = env.cfg.clone();
+    cfg.node_rpc = node.addr;
+    (issuer, node, cfg)
+}
+
 fn offered(v: &PurchaseView) -> (String, bool) {
     match &v.payment {
         Some(PaymentRequest::Offered { uri, reshown, .. }) => (uri.clone(), *reshown),
@@ -1206,4 +1236,41 @@ fn oversized_mock_heights_are_rejected_without_changing_the_tip() {
     assert!(matches!(err, BridgeError::Retryable(_)), "{err}");
     assert_eq!(env.issuer.invoices_created(), invoices);
     assert_eq!(env.issuer.tip(), u32::MAX);
+}
+
+#[test]
+fn not_found_keeps_an_invoiced_purchase_and_blocks_its_offer() {
+    let env = env("notfound-lockup");
+    let mut b = open(&env);
+    let v = b.buy(KIND, OFFER).unwrap();
+    offered(&v);
+    let before = b.state().purchases[0].clone();
+    drop(b);
+
+    // The provider loses its records: the node now reaches one that does not know the purchase.
+    let (lost, _node, cfg) = provider_without_records(&env);
+    let mut b = reopen_at(&cfg);
+    let s = b.status(None).unwrap().remove(0);
+    assert_eq!(s.last_status.as_deref(), Some("NotFound"));
+    assert_eq!(s.stage, Stage::Invoiced);
+    for _ in 0..2 {
+        let again = b.buy(KIND, OFFER).unwrap();
+        assert_eq!(again.purchase_id, v.purchase_id);
+        assert!(withheld(&again).contains("NotFound"), "{:?}", again.payment);
+    }
+
+    // Nothing closes it on its own and no new invoice is requested.
+    assert_eq!(lost.invoices_created(), 1, "only the other client's record");
+    assert_eq!(b.state().purchases.len(), 1);
+    let p = &b.state().purchases[0];
+    assert_eq!(p.stage, Stage::Invoiced);
+    assert_eq!(
+        (&p.request_id, &p.purchase_id, &p.invoice, &p.grant),
+        (
+            &before.request_id,
+            &before.purchase_id,
+            &before.invoice,
+            &before.grant
+        )
+    );
 }
