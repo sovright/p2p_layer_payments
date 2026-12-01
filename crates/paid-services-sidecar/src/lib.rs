@@ -4,7 +4,7 @@
 //! issuer-signed invoice through the user's node, shows a ZIP 321 payment request for the
 //! user's own wallet, follows the purchase and installs the issuer-signed grant on the node.
 //!
-//! **Simulation only.** It talks to a mock node and a mock issuer. The `paidstream_*`
+//! **Simulation only.** It talks to a mock node and a mock issuer. The `paidsvc_*`
 //! methods it calls are proposed RPC contracts, not existing Zakura RPCs.
 
 pub mod bridge;

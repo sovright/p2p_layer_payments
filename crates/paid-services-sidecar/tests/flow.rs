@@ -151,7 +151,7 @@ fn invoice_of(env: &Env, pid: [u8; 16]) -> Invoice {
 /// Mock payment included in the next block, then mined to 3 confirmations (test data).
 fn pay_and_confirm(env: &Env, pid: [u8; 16]) {
     env.issuer.pay(pid, None, None).unwrap();
-    env.issuer.mine(2);
+    env.issuer.mine(2).unwrap();
 }
 
 fn write_config(env: &Env) -> PathBuf {
@@ -196,7 +196,7 @@ fn signed_invoice_to_uri_pending_issued_verified_grant_mock_install() {
 
     // The mock pays with the expiry the wallet profile sets at send time, not the deadline.
     env.issuer.pay(pid, None, None).unwrap();
-    env.issuer.mine(1); // 2 of 3 confirmations
+    env.issuer.mine(1).unwrap(); // 2 of 3 confirmations
     let v = b.status(None).unwrap().remove(0);
     assert_eq!(v.last_status.as_deref(), Some("PaymentSeen"));
     assert_eq!(v.stage, Stage::Invoiced);
@@ -206,7 +206,7 @@ fn signed_invoice_to_uri_pending_issued_verified_grant_mock_install() {
     assert!(withheld(&shown).contains("seen a payment"));
     assert!(withheld(&b.buy(KIND, OFFER).unwrap()).contains("seen a payment"));
 
-    env.issuer.mine(1); // 3 of 3
+    env.issuer.mine(1).unwrap(); // 3 of 3
     let v = b.status(None).unwrap().remove(0);
     assert_eq!(v.stage, Stage::Redeemed);
     assert_eq!(v.last_status.as_deref(), Some("Issued"));
@@ -222,7 +222,7 @@ fn signed_invoice_to_uri_pending_issued_verified_grant_mock_install() {
     let Terms::HeightWindow { blocks } = inv.terms else {
         panic!("the relay offer sells a height window");
     };
-    env.issuer.mine(blocks);
+    env.issuer.mine(blocks).unwrap();
     let v = b.status(None).unwrap().remove(0);
     assert_eq!(v.stage, Stage::Expired);
 }
@@ -725,22 +725,47 @@ fn expired_invoice_is_not_offered_again() {
     let inv = invoice_of(&env, pid);
 
     // The tip reaches the deadline: the offer window closed long before.
-    env.issuer.mine(inv.deadline_height - env.issuer.tip());
+    env.issuer
+        .mine(inv.deadline_height - env.issuer.tip())
+        .unwrap();
     let shown = b.show(v.purchase_id.as_deref().unwrap()).unwrap();
     assert!(withheld(&shown).contains("offer window closed"));
 
     // One block later the provider reports Expired.
-    env.issuer.mine(1);
+    env.issuer.mine(1).unwrap();
     let shown = b.show(v.purchase_id.as_deref().unwrap()).unwrap();
     assert!(withheld(&shown).contains("status is Expired"));
-    let v = b.status(None).unwrap().remove(0);
-    assert_eq!(v.stage, Stage::Expired);
+    assert_eq!(b.state().purchases[0].stage, Stage::Expired);
     let shown = b.show(v.purchase_id.as_deref().unwrap()).unwrap();
     assert!(withheld(&shown).contains("expired"));
-    assert!(
-        b.buy(KIND, OFFER).is_ok(),
-        "a new purchase may start after expiry"
-    );
+    let next = b.buy(KIND, OFFER).unwrap();
+    assert_ne!(next.purchase_id, v.purchase_id);
+    assert_eq!(env.issuer.invoices_created(), 2);
+    offered(&next);
+}
+
+#[test]
+fn buy_closes_an_expired_purchase_without_status() {
+    let env = env("expired-buy");
+    let mut b = open(&env);
+    let v = b.buy(KIND, OFFER).unwrap();
+    let inv = invoice_of(&env, pid_of(&v));
+    env.issuer
+        .mine(inv.deadline_height + 1 - env.issuer.tip())
+        .unwrap();
+
+    // No `status` in between: the repeated buy sees Expired, closes the purchase and
+    // starts nothing in the same call.
+    let again = b.buy(KIND, OFFER).unwrap();
+    assert_eq!(again.purchase_id, v.purchase_id);
+    assert!(withheld(&again).contains("status is Expired"));
+    assert_eq!(b.state().purchases[0].stage, Stage::Expired);
+    assert_eq!(env.issuer.invoices_created(), 1);
+
+    let next = b.buy(KIND, OFFER).unwrap();
+    assert_ne!(next.purchase_id, v.purchase_id);
+    assert_eq!(env.issuer.invoices_created(), 2);
+    offered(&next);
 }
 
 #[test]
@@ -763,7 +788,7 @@ fn no_grant_from_a_local_txid_or_a_user_claim() {
     // Without a verified grant nothing is installed, however far the chain moves.
     let mut b = open(&env);
     b.buy(KIND, OFFER).unwrap();
-    env.issuer.mine(400);
+    env.issuer.mine(400).unwrap();
     let v = b.status(None).unwrap().remove(0);
     assert_eq!(v.stage, Stage::Expired);
     assert!(b.state().purchases[0].grant.is_none());
@@ -787,7 +812,7 @@ fn underpaid_and_noncompliant_payments_get_no_grant_and_no_new_request() {
         let v = b.buy(KIND, OFFER).unwrap();
         let pid = pid_of(&v);
         env.issuer.pay(pid, amount, expiry).unwrap();
-        env.issuer.mine(5);
+        env.issuer.mine(5).unwrap();
         let v = b.status(None).unwrap().remove(0);
         assert_eq!(v.last_status.as_deref(), Some(status), "{name}");
         assert_eq!(v.stage, Stage::Invoiced, "{name}");
@@ -836,7 +861,7 @@ fn the_offer_window_closes_early_but_does_not_stop_a_late_payment() {
     // The window closes at the first tip where the expected expiry plus the margin passes
     // the deadline, before the deadline itself.
     while expiry_at(env.issuer.tip()) + OFFER_MARGIN <= inv.deadline_height {
-        env.issuer.mine(1);
+        env.issuer.mine(1).unwrap();
     }
     assert!(env.issuer.tip() < inv.deadline_height);
     let shown = b.show(v.purchase_id.as_deref().unwrap()).unwrap();
@@ -845,11 +870,11 @@ fn the_offer_window_closes_early_but_does_not_stop_a_late_payment() {
     // A user who scanned the earlier request can still pay late. Once a wallet's expiry
     // passes the deadline, a payment included before the deadline still breaks the rule.
     while expiry_at(env.issuer.tip()) <= inv.deadline_height {
-        env.issuer.mine(1);
+        env.issuer.mine(1).unwrap();
     }
     let included = env.issuer.pay(pid, None, None).unwrap();
     assert!(included <= inv.deadline_height);
-    env.issuer.mine(5);
+    env.issuer.mine(5).unwrap();
     let v = b.status(None).unwrap().remove(0);
     assert_eq!(v.last_status.as_deref(), Some("NeedsReconciliation"));
     assert_eq!(v.stage, Stage::Invoiced);
@@ -1651,4 +1676,140 @@ fn a_code_4_while_the_provider_reports_another_or_no_grant_keeps_the_purchase_op
         assert_eq!(v.stage, Stage::Redeemed, "{tamper:?}");
         assert_eq!(env.issuer.uses(pid), 1, "{tamper:?}");
     }
+}
+
+#[test]
+fn status_continues_after_an_invalid_stored_invoice() {
+    let env = env("status-per-purchase");
+    let mut b = open(&env);
+    b.buy(KIND, OFFER).unwrap();
+    b.buy(KIND, "relay-20").unwrap();
+    drop(b);
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&env.cfg.state_file).unwrap()).unwrap();
+    state["purchases"][0]["invoice"] = json!("00");
+    std::fs::write(&env.cfg.state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+    let before = env.node.calls(rpc::GET_GRANT);
+    let mut b = reopen(&env);
+    let views = b.status(None).unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views[0]
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("stored invoice no longer verifies"));
+    assert!(views[1].note.is_none(), "{:?}", views[1].note);
+    assert_eq!(env.node.calls(rpc::GET_GRANT), before + 1);
+
+    // Named alone, the broken purchase's error is still the command's error.
+    let first = b.state().purchases[0].request_id.clone();
+    let err = b.status(Some(&first)).unwrap_err();
+    assert!(matches!(err, BridgeError::Rejected(_)), "{err}");
+    drop(b);
+
+    // On the command line: `status` reports the note and exits 0; `status PURCHASE` for the
+    // broken purchase still exits with the rejection code.
+    let cfg_path = write_config(&env);
+    let cfg = cfg_path.to_str().unwrap();
+    let out = cli(&["--config", cfg, "status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("stored invoice no longer verifies"));
+    let out = cli(&["--config", cfg, "status", &first]);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+}
+
+#[test]
+fn only_the_canonical_destination_encoding_is_accepted() {
+    let canonical = mock::mock_destination(Network::Test, 0);
+    assert!(uri::check_destination(&canonical, Network::Test).is_ok());
+
+    // The address parser refuses an all-upper-case unified address before any comparison,
+    // so it never reaches the payment request check.
+    let upper = canonical.to_ascii_uppercase();
+    let err = uri::check_destination(&upper, Network::Test).unwrap_err();
+    assert!(err.contains("not a Zcash address"), "{err}");
+
+    // The parser trims surrounding whitespace; such a destination is refused with its own
+    // reason instead of failing the payment request comparison.
+    for padded in [
+        format!(" {canonical} "),
+        format!("{canonical}\n"),
+        format!("\t{canonical}"),
+    ] {
+        let err = uri::check_destination(&padded, Network::Test).unwrap_err();
+        assert!(err.contains("canonical"), "{err}");
+    }
+
+    // The payment request comparison stays byte for byte.
+    let env = env("padded-destination");
+    let mut b = open(&env);
+    let view = b.buy(KIND, OFFER).unwrap();
+    let mut inv = invoice_of(&env, pid_of(&view));
+    inv.destination = format!(" {} ", inv.destination);
+    let request = uri::build_payment_uri(&inv);
+    assert!(uri::verify_payment_uri(&request, &inv, Network::Test).is_err());
+}
+
+#[test]
+fn rejected_mock_payments_do_not_mine_a_block() {
+    let env = env("mock-payment-errors");
+    let tip = env.issuer.tip();
+    assert!(matches!(
+        env.issuer.pay([0; 16], None, None),
+        Err(MockError::UnknownPurchase)
+    ));
+    assert_eq!(env.issuer.tip(), tip);
+    let mut b = open(&env);
+    let v = b.buy(KIND, OFFER).unwrap();
+    let id = pid_of(&v);
+    env.issuer.pay(id, None, None).unwrap();
+    let paid_tip = env.issuer.tip();
+    assert!(matches!(
+        env.issuer.pay(id, None, None),
+        Err(MockError::AlreadyPaid)
+    ));
+    assert_eq!(env.issuer.tip(), paid_tip);
+}
+
+#[test]
+fn oversized_mock_heights_are_rejected_without_changing_the_tip() {
+    let env = env("mock-height-limits");
+    let client = RpcClient::from_cookie_file(env.node.addr, &env.cfg.cookie_file).unwrap();
+    let tip = env.issuer.tip();
+    let mut b = open(&env);
+    let v = b.buy(KIND, OFFER).unwrap();
+    // Out of the u32 range: refused as invalid parameters. In range but past the top: the
+    // mock's own refusal. Neither moves the tip.
+    for (params, expected) in [
+        (json!({"blocks": 4294967296u64}), -32602),
+        (json!({"blocks": u32::MAX}), contract::CODE_MOCK_CONTROL),
+    ] {
+        let err = client.call("mock_mine", params).unwrap_err();
+        assert!(
+            matches!(err, RpcError::Rpc { code, .. } if code == expected),
+            "{err}"
+        );
+        assert_eq!(env.issuer.tip(), tip);
+    }
+    let err = client
+        .call(
+            "mock_pay",
+            json!({"purchase_id": v.purchase_id, "expiry_height": 4294967296u64}),
+        )
+        .unwrap_err();
+    assert!(matches!(err, RpcError::Rpc { code: -32602, .. }), "{err}");
+    assert_eq!(env.issuer.tip(), tip);
+    assert!(
+        env.issuer.mine(1).is_ok(),
+        "overflow must not poison the issuer lock"
+    );
+
+    // A tip that leaves no room for the deadline margin refuses the invoice instead of
+    // panicking with the issuer lock held. The sidecar keeps the request for a retry.
+    env.issuer.mine(u32::MAX - env.issuer.tip()).unwrap();
+    let invoices = env.issuer.invoices_created();
+    let err = b.buy(KIND, "relay-20").unwrap_err();
+    assert!(matches!(err, BridgeError::Retryable(_)), "{err}");
+    assert_eq!(env.issuer.invoices_created(), invoices);
+    assert_eq!(env.issuer.tip(), u32::MAX);
 }

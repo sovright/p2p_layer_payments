@@ -650,7 +650,8 @@ impl Bridge {
 
     /// Offers the payment request only while the stored invoice still passes the receipt
     /// checks, the provider still reports the purchase as pending and the offer window is
-    /// open. Otherwise it is withheld.
+    /// open. Otherwise it is withheld. An Expired answer without a grant also closes the
+    /// purchase, as `status` does, so `buy`, `show` and `resume` can close it too.
     fn present(&mut self, idx: usize, reshown: bool) -> Result<PurchaseView, BridgeError> {
         let inv = self.stored_invoice(idx)?;
         if let Err(reason) = self.recheck_invoice(idx, &inv) {
@@ -685,6 +686,16 @@ impl Bridge {
         }
         match answer.status {
             PurchaseStatus::Pending => {}
+            // The same rule as `status`: Expired without a grant closes the purchase, so the
+            // next `buy` of this offer starts a new one.
+            PurchaseStatus::Expired if answer.grant.is_none() => {
+                self.state.purchases[idx].stage = Stage::Expired;
+                self.set_note(idx, None)?;
+                return Ok(self.withheld(
+                    idx,
+                    "purchase status is Expired; no payment request shown",
+                ));
+            }
             PurchaseStatus::PaymentSeen => {
                 return Ok(self.withheld(
                     idx,
@@ -750,14 +761,22 @@ impl Bridge {
     }
 
     /// Asks the provider (through the node) for the status of open purchases.
+    ///
+    /// With one named purchase, its error is the command's error. Without one, a failing
+    /// purchase gets a note and the others are still followed, as in `resume`; a state error
+    /// or a simulated crash still stops the command.
     pub fn status(&mut self, which: Option<&str>) -> Result<Vec<PurchaseView>, BridgeError> {
-        let targets: Vec<usize> = match which {
-            Some(w) => vec![self.find(w)?],
-            None => self.open_indices(),
-        };
+        if let Some(w) = which {
+            let idx = self.find(w)?;
+            return Ok(vec![self.refresh(idx)?]);
+        }
         let mut out = Vec::new();
-        for idx in targets {
-            out.push(self.refresh(idx)?);
+        for idx in self.open_indices() {
+            match self.refresh(idx) {
+                Ok(v) => out.push(v),
+                Err(e @ (BridgeError::SimulatedCrash(_) | BridgeError::State(_))) => return Err(e),
+                Err(e) => out.push(self.view_note(idx, e.to_string())),
+            }
         }
         Ok(out)
     }

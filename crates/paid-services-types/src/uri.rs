@@ -33,10 +33,18 @@ impl TryFromAddress for Shielded {
     }
 }
 
-/// The invoice destination must be a shielded address on the configured network.
+/// The invoice destination must be a shielded address on the configured network, in the
+/// encoding the address parser writes back.
+///
+/// The parser trims surrounding whitespace, and the payment request is compared with the
+/// invoice string byte for byte, so a destination that only parses after trimming is refused
+/// here with its own reason.
 pub fn check_destination(destination: &str, network: Network) -> Result<(), String> {
     let addr = ZcashAddress::try_from_encoded(destination)
         .map_err(|e| format!("destination is not a Zcash address: {e}"))?;
+    if addr.encode() != destination {
+        return Err("destination is not in its canonical encoding".into());
+    }
     addr.convert_if_network::<Shielded>(network.network_type())
         .map(|_| ())
         .map_err(|e| match e {
