@@ -215,6 +215,9 @@ has not seen yet is still reported as Pending, and a second payment only goes to
         (_, Some(e)) => println!("  grant entitlement {e:?}"),
         _ => {}
     }
+    if let Some(o) = &v.output {
+        println!("  redemption output, hex (mock test data): {o}");
+    }
     if let Some(n) = &v.note {
         println!("  note: {n}");
     }

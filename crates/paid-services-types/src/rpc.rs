@@ -2,7 +2,7 @@
 //!
 //! These are proposals for this prototype, not Zakura RPCs. Each method is documented in the
 //! style of zakura-rpc's `RpcServer` trait (`crates/zakura-rpc/src/methods.rs`), so that adding
-//! it to Zakura is mostly a trait entry and a handler. All three would be Admin methods,
+//! it to Zakura is mostly a trait entry and a handler. All of them would be Admin methods,
 //! served only on the loopback, cookie-authenticated listener, and off unless enabled in the
 //! node's config. The node never takes the client NodeId as a parameter: it is the node's own
 //! TLS identity on its P2P session with the provider.
@@ -47,6 +47,25 @@ pub const GET_GRANT: &str = "paidsvc_getgrant";
 /// own NodeId. Installing the same bytes again changes nothing; a different grant for the
 /// same purchase is refused (code 4).
 pub const INSTALL_GRANT: &str = "paidsvc_installgrant";
+
+/// Presents a verified grant to the provider and returns the service's output. This is how
+/// services redeemed with the provider, such as the mock one-shot test-data service, redeem a
+/// grant.
+///
+/// method: post
+/// tags: paidsvc
+///
+/// # Notes
+///
+/// The node sends the grant over its authenticated P2P session with the provider and returns
+/// the provider's answer unchanged. The grant is the idempotency key: the first redemption
+/// uses the grant up, and the provider stores the output durably before it answers. Every
+/// later redemption of the same grant by the same client, including one after the provider
+/// restarts, is answered from the stored output and uses nothing more. So a lost answer is
+/// retried with the same grant, and a service whose output would differ on a second run still
+/// answers the same. A grant the provider does not redeem this way is refused (code 4). Any
+/// other error, or no answer, leaves the outcome unknown.
+pub const REDEEM_GRANT: &str = "paidsvc_redeemgrant";
 
 /// Parameters of [`REQUEST_INVOICE`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,4 +140,20 @@ pub struct InstallGrantResult {
     pub installed: bool,
     /// The installed grant's id (hex, 16 bytes).
     pub grant_id: String,
+}
+
+/// Parameters of [`REDEEM_GRANT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemGrantParams {
+    /// The issuer-signed grant (hex).
+    pub grant: String,
+}
+
+/// Result of [`REDEEM_GRANT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemGrantResult {
+    /// The redeemed grant's id (hex, 16 bytes).
+    pub grant_id: String,
+    /// The service's output (hex). Only the service's adapter reads it.
+    pub output: String,
 }

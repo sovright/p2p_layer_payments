@@ -22,7 +22,7 @@ The sidecar sits between a user's own Zcash wallet and their Zakura node and buy
 4. an issuer-signed grant;
 5. the redeem step.
 
-What differs per service is handled by a small adapter. The relay block stream is the first and only one.
+What differs per service is handled by a small adapter. There are two: the relay block stream, and a mock one-shot service that answers one grant with fixed test data. The second exists only to check that the core is not tied to the relay stream.
 
 ### What it is and is not
 
@@ -30,12 +30,14 @@ What differs per service is handled by a small adapter. The relay block stream i
   - `paidsvc_requestinvoice`
   - `paidsvc_getgrant`
   - `paidsvc_installgrant`
+  - `paidsvc_redeemgrant`
 - **A signed grant is the trusted issuer's access authorization, not on-chain proof of payment.** The sidecar takes access decisions only from issuer-signed objects that verify against its pinned issuer key. It never derives a grant or a payment from any of these:
   - a local txid;
   - a user statement;
   - the node's chain RPC.
 - **A mock grant install is not stream consumption.** There is no P2P service here, no capability bit or stream kind, and no ZIP 316 Revision 2 support.
-- **No catalogue or discovery yet.** The user names the service kind and offer. Signed provider advertisements, a catalogue RPC and a second service are planned for the next PR.
+- **No catalogue or discovery yet.** The user names the service kind and offer. Signed provider advertisements and a catalogue RPC are planned for a later PR.
+- **The one-shot test-data service is a mock.** No real service sits behind `mock.testdata.oneshot/1`, and its payload is a constant.
 - **The mock node's client identity is a configured value.** It stands in for the TLS-proven NodeId of a real P2P session. A `NotFound` for another NodeId tests the mock contract only, not real P2P authentication.
 - **All mock values are test data, not proposals:** heights, prices, confirmation counts, deadline margins and offers.
 - **Mock destinations are synthetic testnet unified addresses.** Their Orchard receiver deliberately holds an invalid point encoding, so no wallet should be able to pay them. This was not tested against a wallet.
@@ -94,19 +96,37 @@ The grant adds a grant id, the **entitlement** that matches the terms, and the s
 
 **Service params and adapters.** `service_params` are opaque to the core and limited to 1,024 bytes. Only the service's adapter reads and validates them.
 
-An adapter (`ServiceAdapter` in `paid-services-types`) does three things:
+An adapter (`ServiceAdapter` in `paid-services-types`) does these things:
 - checks which terms its service sells;
 - checks the service's params;
-- says how a grant is redeemed.
+- says how a grant is redeemed;
+- for a service redeemed with the provider, checks the output the provider returns.
 
 The relay adapter (`paid-services-relay`):
 - sells height windows only;
 - its params carry the session allowance;
 - its grants are redeemed by installing them on the user's node (`paidsvc_installgrant`), which presents them to the provider.
 
+The one-shot test-data adapter (`paid-services-testdata`):
+- sells `OneShot` only, with a one-byte params version;
+- its grants are redeemed with the provider through the node (`paidsvc_redeemgrant`), never installed on the node;
+- it accepts an output only if it names the redeemed grant's id and carries 1 to 256 bytes of payload.
+
+**Reusing a grant.** The two redemptions differ in what a second attempt means:
+- **Install on the node (relay):** installing the same bytes again changes nothing. The purchase stays open until the provider reports it expired, and `resume` installs the same grant again.
+- **Redeem with the provider (one-shot):** the grant is the idempotency key. The first redemption uses the grant up. Presenting the same grant again, after a lost answer or a restart, gets the same output and uses nothing more. Once the sidecar has stored a checked output, the purchase is finished, and buying the offer again starts a new purchase. Another client's grant, and a grant of a service redeemed on the node, are refused with code 4. This is the proposed contract, implemented by the mock provider only.
+  - **The output is stored durably.** The provider stores it before it answers, and answers every later redemption of that grant from what it stored, also after its own restart. A service whose output would differ on a second run therefore still answers the same.
+  - **The mock keeps its redemptions in memory**, so it meets this only while it runs.
+  - **A refusal the sidecar can confirm closes the purchase.** Code 4 from `paidsvc_redeemgrant` is the provider's refusal of that grant. The sidecar treats it as final, and closes the purchase in `grant_refused`, only after two checks:
+    - the grant still matches the node's NodeId, read again for the check, and the configuration;
+    - `paidsvc_getgrant` still reports the same grant as issued.
+  - **Otherwise the purchase stays open with its grant**, for example after the node's identity changed, or when a provider lost its records.
+  - **A refused purchase keeps its ids, invoice and grant.** Buying the offer again starts a new purchase that needs its own payment. Every `buy` that shows that purchase's payment request says so.
+  - **Every other redeem error leaves the outcome unknown**, and `resume` presents the same grant again.
+
 The sidecar refuses a service kind it has no adapter for before sending any request.
 
-**RPC methods.** The parameter and result types are serde structs in `paid-services-types/src/rpc.rs`, each documented in the style of zakura-rpc's `RpcServer` trait. All three methods would be Admin methods: loopback only, cookie-authenticated, and off unless enabled. The client NodeId is never a parameter.
+**RPC methods.** The parameter and result types are serde structs in `paid-services-types/src/rpc.rs`, each documented in the style of zakura-rpc's `RpcServer` trait. All four methods would be Admin methods: loopback only, cookie-authenticated, and off unless enabled. The client NodeId is never a parameter.
 
 **Who signs, and how a node learns the issuer key.** The issuer signs invoices and grants and decides on payments; the observer watches the provider's receiving wallet. Both run on the provider's side, outside the provider's node process. The provider's node relays invoice and grant requests to them over a local, operator-only interface.
 
@@ -177,7 +197,7 @@ A second, different grant for the same purchase is refused, and the first is kep
 - Every write goes to a synced temporary file, which is then renamed over the state file. The rename is the commit point, and a failed write says which side of it it stopped on. Before the rename: the state file was not replaced. The rename itself failed: whether the file was replaced is not known, so nothing is undone, and the same process saves nothing more until the state is opened again, which reads what the file holds. After the rename, when syncing the directory: the file holds the new state, but it may not survive a crash. All three exit with code 4. Only `release` undoes its change in memory, and only when nothing was written. Other commands stop with the error and keep their change in memory, so a library caller should open the state again rather than go on with the same bridge. A state file named without a directory, such as a bare `state.json`, skips the directory sync. This was reasoned for a local file system; network file systems were not assessed.
 - A lock file stops a second process on the same state.
 - A corrupt or inconsistent state file is refused and left untouched.
-- **Older sidecars cannot read every file.** A sidecar from before `release` refuses a state file that holds a released purchase. It treats the file as corrupt and leaves it untouched, and the refusal covers every purchase in that file. A file without a released purchase is written as before. The format number stays 2; whether to raise it is open.
+- **Older sidecars cannot read every file.** A sidecar from before the `grant_refused` stage refuses a state file that holds such a purchase, and a sidecar from before `release` refuses one that holds a released purchase. It treats the file as corrupt and leaves it untouched, and the refusal covers every purchase in that file. A file without a released purchase is written as before. The format number stays 2; whether to raise it is open.
 
 ### Proposed contract error codes
 
@@ -188,10 +208,10 @@ These are prototype values, defined in `crates/paid-services-types/src/contract.
 | 1 | `Disabled` | Kept. Paid services are off in the node's config. |
 | 2 | `ProviderUnreachable` | Kept. The provider may or may not have recorded the request. |
 | 3 | `Rejected` | Final. The provider refused the request, for example with `RequestConflict` or `UnknownService`. |
-| 4 | `InvalidGrant` | `paidsvc_installgrant` only: the node refused the grant. |
+| 4 | `InvalidGrant` | `paidsvc_installgrant`: the node refused the grant. `paidsvc_redeemgrant`: the provider refused it; see reusing a grant for when the sidecar treats that as final. |
 | 9 | mock control | Mock node only: its control methods, and an answer the mock cannot build (an encoding failure, or a mock tip too high for an invoice deadline). For `paidsvc_requestinvoice` it is not final: the purchase stays `requested` with its request_id, and `resume` or the next `buy` retries the same request. A mock tip that is too high stays too high, so that retry gets code 9 again. |
 
-Only code 3 ends a purchase. Every other error answer leaves the purchase in `requested` with its request_id, and so does a missing answer. That covers codes the sidecar does not recognise and standard JSON-RPC codes. `resume`, or the next `buy` for the same offer, retries the same request. A new request_id is never created for it.
+For `paidsvc_requestinvoice`, only code 3 ends a purchase. Every other error answer leaves the purchase in `requested` with its request_id, and so does a missing answer. That covers codes the sidecar does not recognise and standard JSON-RPC codes. `resume`, or the next `buy` for the same offer, retries the same request. A new request_id is never created for it.
 
 A malformed answer is kept for retry the same way: a missing field or bad hex. The provider may already hold an invoice for that request_id. An invoice that fails its signature or a check is rejected.
 
@@ -203,10 +223,17 @@ Zakura answers handler errors with HTTP 200 (`zakura-rpc/src/server/http.rs:180`
 - **`Pending` does not mean "not paid".** It means the provider has seen no payment yet. A payment that was just broadcast may not have been seen. Showing the QR code or link again cannot prevent a second payment: `show` only warns.
 - **A mock grant install is not stream consumption.** `paidsvc_installgrant` on the mock node only records the grant. No node receives or consumes a paid stream.
 - **No wallet result reaches the sidecar.** QR and deep-link wallets return nothing to the caller, so the sidecar cannot detect a lost wallet answer.
-- **The real node side does not exist yet:** the three RPCs, the P2P services, grant persistence in the node, and capability allocation.
+- **Some refusals keep a purchase open.**
+  - A code 4 the sidecar cannot confirm keeps a one-shot purchase open, and so does every refusal on the install path, where the node checks the grant against its own configuration.
+  - Purchases at `Underpaid` or `NeedsReconciliation` before a grant stay as they are, and so does one at `NotFound` unless the user releases it: nothing in the contract makes those final.
+  - A `granted` purchase asks the provider for its status only to confirm a code 4.
+- **What happens to the payment of a `grant_refused` purchase is open.** The issuer granted the purchase, and the provider then refused the grant, so no access was given. `docs/missed-payments-proposal.md` does not cover this case.
+- **The sidecar cannot see a provider that breaks the redeem contract.** A provider that used a grant and then answered code 4 would still pass both checks, and the purchase would close as `grant_refused`.
+- **One-shot grants have no deadline.** A `OneShot` entitlement carries no expiry height, and the mock expires only height-window grants. A one-shot purchase whose provider never answers stays open, and `resume` keeps presenting the same grant. A real one-shot service will need a deadline. Where it would live is open: putting it in the grant would change the signed grant format, and none is added here.
 - **`release` settles nothing.** It does not refund, does not prove that an invoice was unpaid, and asks the provider nothing beyond one `paidsvc_getgrant`. If the released invoice was paid, a new purchase of the offer is a second payment. Refunds and reconciliation are outside the sidecar.
-- **Some purchases answered `NotFound` keep their offer blocked.** `release` refuses an invoice bound to another NodeId than the node's current one, since the provider answers NotFound to another NodeId whatever the purchase's state. If the node's identity cannot be restored, that offer stays blocked. A redeemed purchase that the provider answers NotFound for is not covered either: it keeps its offer until the provider reports it expired.
-- **Not in this PR:** a catalogue of signed provider offers, a second service, and spending caps per service kind. Only the per-purchase limit exists.
+- **Some purchases answered `NotFound` keep their offer blocked.** `release` refuses an invoice bound to another NodeId than the node's current one, since the provider answers NotFound to another NodeId whatever the purchase's state. If the node's identity cannot be restored, that offer stays blocked. A redeemed purchase whose service keeps it open after redemption, such as the relay stream, is not covered either: when the provider answers NotFound, it keeps its offer until the provider reports it expired.
+- **The real node side does not exist yet:** the four RPCs, the P2P services, grant persistence in the node, and capability allocation.
+- **Not in this PR:** a catalogue of signed provider offers, and spending caps per service kind. Only the per-purchase limit exists.
 
 ### Layout
 
@@ -216,6 +243,7 @@ The workspace mirrors Zakura's `crates/` layout, so it can move into that tree l
 |---|---|
 | `crates/paid-services-types` | Sync-only, no I/O. The signed invoice and grant codec, the checks, the adapter trait, the RPC types, the contract error codes, the ZIP 321 code, the wallet expiry profile and the sidecar config type. |
 | `crates/paid-services-relay` | No I/O. The relay stream's service kind, parameters and adapter. |
+| `crates/paid-services-testdata` | No I/O. The mock one-shot service's kind, parameters, output format and adapter. Test data only. |
 | `crates/paid-services-sidecar` | The `paid-services-sidecar` CLI, the durable state file and the node RPC client. |
 | `crates/paid-services-mock` | The mock node and issuer, and the `paid-services-mock` CLI. Used only by tests and the demo. |
 

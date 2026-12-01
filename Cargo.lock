@@ -323,6 +323,7 @@ dependencies = [
  "ed25519-zebra",
  "hex",
  "paid-services-relay",
+ "paid-services-testdata",
  "paid-services-types",
  "rand_core",
  "serde_json",
@@ -347,6 +348,7 @@ dependencies = [
  "hex",
  "paid-services-mock",
  "paid-services-relay",
+ "paid-services-testdata",
  "paid-services-types",
  "qrcode",
  "rand_core",
@@ -354,6 +356,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zakura-zip321",
+]
+
+[[package]]
+name = "paid-services-testdata"
+version = "0.1.0"
+dependencies = [
+ "paid-services-types",
 ]
 
 [[package]]

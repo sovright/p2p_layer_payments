@@ -28,15 +28,24 @@ pub enum Stage {
     Rejected,
     /// A verified grant is stored but not yet redeemed.
     Granted,
-    /// The grant was redeemed the way its service says (for the relay stream, a mock install on
-    /// the node).
+    /// The grant was redeemed the way its service says. For the relay stream that is a mock
+    /// install on the node, and the purchase stays open until it expires. For a service
+    /// redeemed with the provider it is a stored output, and the purchase is finished.
     Redeemed,
     /// The provider reported the purchase as expired.
     Expired,
+    /// The provider refused the grant (`paidsvc_redeemgrant` code 4), and the sidecar treated
+    /// the refusal as final after two checks: the grant still matched the node and the
+    /// configuration, and the provider still reported the same grant as issued. Under the
+    /// proposed contract nothing was redeemed. The issuer had granted the purchase, so its ids,
+    /// invoice and grant stay. Sidecars from before this stage refuse a state file that holds
+    /// it.
+    GrantRefused,
 }
 
 impl Stage {
-    /// Whether the purchase still needs work.
+    /// Whether the stage alone leaves work. A redeemed purchase is also finished when its
+    /// service is redeemed with the provider; the sidecar checks that with the adapter.
     pub fn is_open(self) -> bool {
         matches!(
             self,
@@ -53,6 +62,7 @@ impl Stage {
             Stage::Granted => "granted",
             Stage::Redeemed => "redeemed",
             Stage::Expired => "expired",
+            Stage::GrantRefused => "grant_refused",
         }
     }
 }
@@ -81,6 +91,10 @@ pub struct Purchase {
     /// Signed grant bytes, hex, exactly as received.
     #[serde(default)]
     pub grant: Option<String>,
+    /// The checked output of a grant redeemed with the provider, hex. Absent for services
+    /// redeemed on the node, so their state files keep their earlier shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     /// A note about the last step.
     #[serde(default)]
     pub note: Option<String>,
@@ -90,14 +104,6 @@ pub struct Purchase {
     /// so a file without a released purchase stays readable by older sidecars.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released: bool,
-}
-
-impl Purchase {
-    /// Whether this purchase keeps `buy` from starting another purchase of its offer: an open
-    /// purchase does, except a released one that is still waiting at `invoiced`.
-    pub fn holds_offer(&self) -> bool {
-        self.stage.is_open() && !(self.released && self.stage == Stage::Invoiced)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,7 +354,11 @@ fn validate(p: &Purchase) -> Result<(), String> {
     if let Some(pid) = &p.purchase_id {
         hex_array::<16>(pid).map_err(|e| format!("purchase_id: {e}"))?;
     }
-    for (name, field) in [("invoice", &p.invoice), ("grant", &p.grant)] {
+    for (name, field) in [
+        ("invoice", &p.invoice),
+        ("grant", &p.grant),
+        ("output", &p.output),
+    ] {
         if let Some(h) = field {
             hex_bytes(h).map_err(|e| format!("{name}: {e}"))?;
         }
@@ -377,5 +387,9 @@ fn validate(p: &Purchase) -> Result<(), String> {
         Stage::Granted => needs(p.invoice.is_some() && p.grant.is_some(), "a grant"),
         Stage::Redeemed => needs(p.invoice.is_some() && p.grant.is_some(), "a redeemed grant"),
         Stage::Expired => needs(p.purchase_id.is_some(), "a purchase_id"),
+        Stage::GrantRefused => needs(
+            p.purchase_id.is_some() && p.invoice.is_some() && p.grant.is_some(),
+            "its purchase_id, invoice and grant",
+        ),
     }
 }

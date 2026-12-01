@@ -1,0 +1,15 @@
+[package]
+name = "paid-services-testdata"
+description = "A mock one-shot paid service that answers one grant with fixed test data: its service kind, parameters, output format and sidecar adapter. Test data only. No I/O."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+paid-services-types.workspace = true
+
+[lints]
+workspace = true
