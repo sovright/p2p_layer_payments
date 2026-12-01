@@ -1186,6 +1186,8 @@ fn a_one_shot_purchase_uses_the_same_core_and_is_redeemed_with_the_provider() {
     assert_eq!(again.stage, Stage::Invoiced);
     assert_ne!(pid_of(&again), pid);
     assert_eq!(b.state().purchases.len(), 2);
+    // The redeemed purchase is finished, so its grant does not withhold the new request.
+    offered(&again);
 }
 
 #[test]
