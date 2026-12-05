@@ -258,6 +258,9 @@ impl CreditClient {
         let mut record = self.load(&name)?;
         self.check_config(&name, &record, config)?;
         if record.stage == ClientStage::Complete {
+            // A finish that ended NotDurable leaves this record behind; make it durable before
+            // the credential is handed out.
+            self.store.ensure_durable(&name)?;
             return self.stored_credential(&name, &record, config);
         }
         let pending_bytes = guac::zeroize::Zeroizing::new(self.unhex(&name, &record.pending)?);
@@ -277,7 +280,8 @@ impl CreditClient {
         Ok(credential)
     }
 
-    /// The stored credential of a complete purchase; `None` while pending.
+    /// The stored credential of a complete purchase; `None` while pending. The record is
+    /// synced ([`RecordDir::ensure_durable`]) before the credential is returned.
     pub fn credential(
         &self,
         purchase_id: &[u8; 16],
@@ -289,7 +293,11 @@ impl CreditClient {
         self.check_config(&name, &record, config)?;
         match record.stage {
             ClientStage::Pending => Ok(None),
-            ClientStage::Complete => self.stored_credential(&name, &record, config).map(Some),
+            ClientStage::Complete => {
+                // As in finish: durable before it is handed out.
+                self.store.ensure_durable(&name)?;
+                self.stored_credential(&name, &record, config).map(Some)
+            }
         }
     }
 

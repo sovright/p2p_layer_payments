@@ -1198,3 +1198,79 @@ fn store_directories_and_files_are_private_to_the_user() {
         Err(KeyFileError::Permissions(_, 0o640))
     ));
 }
+
+fn is_not_durable<T>(result: &Result<T, ClientError>) -> bool {
+    matches!(
+        result,
+        Err(ClientError::Store(StoreError::NotDurable { .. }))
+    )
+}
+
+/// `finish` and `credential` hand out a stored credential only once it is durable. A `finish`
+/// that ended `NotDurable` leaves the complete record behind; every later read repeats the
+/// sync first. The sync is made to fail for real by taking read permission off the records
+/// directory, so it cannot be opened for the sync; reading the record needs only search
+/// permission. This is an open failure, not an `fsync` that itself fails.
+#[test]
+fn a_stored_credential_is_handed_out_only_once_durable() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    let env = Env::new("durable-credential");
+    env.confirm(90);
+    let issuer = env.issuer();
+    let client = env.client();
+    let signed = env.signed(90);
+    let request = client
+        .begin(
+            &signed,
+            issuer.configuration(),
+            &issuer.challenge(NOW).unwrap(),
+        )
+        .unwrap();
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
+
+    // The rename lands and the directory sync fails: complete on disk, not known durable.
+    assert!(is_not_durable(&client.finish_with(
+        &[90; 16],
+        &response,
+        &env.config,
+        Some(SaveFault::AfterRename)
+    )));
+    let record = client.record(&[90; 16]).unwrap().unwrap();
+    assert_eq!(record.stage, ClientStage::Complete);
+    let stored = record.credential.clone().unwrap();
+
+    let records = env.client_dir.join("records");
+    chmod(&records, 0o300);
+    // Fail rather than pass silently where permissions do not apply (for example as root).
+    assert!(
+        std::fs::read_dir(&records).is_err(),
+        "this test needs directory permissions to apply to the user running it"
+    );
+    // The sync fails again: neither a retried finish nor credential hands the credential out.
+    assert!(is_not_durable(&client.finish(
+        &[90; 16],
+        &response,
+        &env.config
+    )));
+    assert!(is_not_durable(&client.credential(&[90; 16], &env.config)));
+    // Nor after a restart.
+    drop(client);
+    let client = env.client();
+    assert!(is_not_durable(&client.credential(&[90; 16], &env.config)));
+    assert!(is_not_durable(&client.finish(
+        &[90; 16],
+        &response,
+        &env.config
+    )));
+
+    // Once the sync succeeds, both hand out the stored credential, and the record is as it was.
+    chmod(&records, 0o700);
+    let from_finish = client.finish(&[90; 16], &response, &env.config).unwrap();
+    let from_credential = client.credential(&[90; 16], &env.config).unwrap().unwrap();
+    assert_eq!(hex::encode(&*from_finish.to_storage_bytes()), stored);
+    assert_eq!(hex::encode(&*from_credential.to_storage_bytes()), stored);
+    assert_eq!(client.record(&[90; 16]).unwrap().unwrap(), record);
+}

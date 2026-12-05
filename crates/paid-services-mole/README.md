@@ -112,7 +112,7 @@ That holds only under these assumptions:
 - **Moderator key.** The key is unchanged and secret.
 - **Crypto not assessed.** The guac / vole_in_rust cryptography is taken as given.
 
-So these tests are **not evidence of general security or crash safety**. The `ensure_durable` fsync failure path cannot be injected and is not tested.
+So these tests are **not evidence of general security or crash safety**. The `ensure_durable` failure is tested only by making the records directory impossible to open for the sync (read permission removed). An `fsync` that itself fails (for example EIO) is not injected.
 
 ## Dependencies
 
