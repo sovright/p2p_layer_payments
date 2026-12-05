@@ -2,7 +2,9 @@
 //!
 //! Per purchase, a durable [`IssuanceRecord`] moves `bound(request) → issued(response)`:
 //!
-//! 1. The invoice must verify and name this Moderator ([`crate::mapping`]).
+//! 1. The invoice must verify, name this Moderator ([`crate::mapping`]) and name the caller's
+//!    NodeId as its client ([`CallerContext`]). A caller the invoice does not name is refused
+//!    before any record is read or written, also for a purchase already issued.
 //! 2. With no record yet, the payment source must report [`PaymentStatus::Confirmed`] for the
 //!    invoiced amount. The request is then verified by
 //!    [`PqModerator::prepare_issuance`] (so a malformed or invalid request never binds the
@@ -129,6 +131,9 @@ pub enum IssueError {
     /// The invoice does not authorise a credential from this Moderator.
     #[error(transparent)]
     Invoice(#[from] MappingError),
+    /// The invoice names another client than the caller's NodeId.
+    #[error("the invoice is for another client NodeId than the caller's")]
+    CallerMismatch,
     /// The payment source does not confirm the purchase.
     #[error("purchase not paid: the payment source reports {0:?}")]
     NotPaid(PaymentStatus),
@@ -250,6 +255,31 @@ pub fn load_moderator(
         .map_err(KeyFileError::Moderator)
 }
 
+/// The peer the transport has authenticated, as the caller of [`CreditIssuer::handle`] states
+/// it.
+///
+/// **This is not authentication.** Nothing here proves the NodeId: the caller vouches that its
+/// transport (in Zakura, the TLS-authenticated P2P session) established it, as the mock node's
+/// configured NodeId stands in for a TLS-proven one in the sidecar prototype. Without such a
+/// transport, anyone who can call the provider can claim any NodeId, so using this crate
+/// without a trusted caller context is only a controlled local experiment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallerContext {
+    node_id: [u8; 32],
+}
+
+impl CallerContext {
+    /// A context for `node_id`, which the caller states its transport authenticated.
+    pub fn from_authenticated_transport(node_id: [u8; 32]) -> Self {
+        Self { node_id }
+    }
+
+    /// The caller's NodeId.
+    pub fn node_id(&self) -> [u8; 32] {
+        self.node_id
+    }
+}
+
 /// What the provider expects of every invoice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderSettings {
@@ -348,16 +378,18 @@ impl<P: PaymentSource> CreditIssuer<P> {
     /// Answers `request` for the purchase `signed_invoice` names.
     pub fn handle(
         &self,
+        caller: &CallerContext,
         signed_invoice: &[u8],
         request: &PqCredentialRequest,
         now: u64,
     ) -> Result<CredentialResponse, IssueError> {
-        self.handle_with(signed_invoice, request, now, Fault::default())
+        self.handle_with(caller, signed_invoice, request, now, Fault::default())
     }
 
     /// [`handle`](Self::handle) with injected faults. A test hook.
     pub fn handle_with(
         &self,
+        caller: &CallerContext,
         signed_invoice: &[u8],
         request: &PqCredentialRequest,
         now: u64,
@@ -366,7 +398,16 @@ impl<P: PaymentSource> CreditIssuer<P> {
         // One purchase decision at a time in this process; the store lock keeps other
         // processes out.
         let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
-        let offer = mapping::check_invoice(signed_invoice, &self.expected, self.configuration())?;
+        let expected = Expected {
+            client_node_id: Some(caller.node_id()),
+            ..self.expected
+        };
+        let offer = match mapping::check_invoice(signed_invoice, &expected, self.configuration()) {
+            Err(MappingError::Field {
+                field: "client_node_id",
+            }) => return Err(IssueError::CallerMismatch),
+            result => result?,
+        };
         if request.endorsement_type() != PqEndorsementPolicy::NotRequired.protocol_type() {
             return Err(IssueError::EndorsementType);
         }

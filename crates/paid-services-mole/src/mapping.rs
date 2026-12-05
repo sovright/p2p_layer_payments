@@ -50,8 +50,8 @@ pub struct Expected {
     pub issuer_key: [u8; 32],
     /// The provider's NodeId.
     pub provider_node_id: [u8; 32],
-    /// The client's NodeId. The provider has no authenticated peer here (no transport), so it
-    /// passes `None` and this field is not checked on its side.
+    /// The client's NodeId: the client's own, or on the provider side the caller's NodeId from
+    /// a [`crate::provider::CallerContext`]. `None` skips the check.
     pub client_node_id: Option<[u8; 32]>,
 }
 

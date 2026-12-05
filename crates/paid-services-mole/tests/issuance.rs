@@ -18,8 +18,8 @@ use paid_services_mole::client::{ClientError, ClientStage, CreditClient};
 use paid_services_mole::mapping::{self, Expected, MappingError};
 use paid_services_mole::payment::{MockPaymentSource, PaymentStatus};
 use paid_services_mole::provider::{
-    create_moderator_key, load_moderator, CrashPoint, CreditIssuer, Fault, IssueError,
-    KeyFileError, ProviderSettings, Stage,
+    create_moderator_key, load_moderator, CallerContext, CrashPoint, CreditIssuer, Fault,
+    IssueError, KeyFileError, ProviderSettings, Stage,
 };
 use paid_services_mole::store::{SaveFault, StoreError};
 use paid_services_types::codec::{self, Invoice, Network, Terms};
@@ -69,6 +69,11 @@ fn settings() -> ProviderSettings {
         issuer_key: codec::public_key_bytes(&issuer_key()),
         provider_node_id: PROVIDER,
     }
+}
+
+/// The caller as the (absent) transport would authenticate it: the invoice's client.
+fn caller() -> CallerContext {
+    CallerContext::from_authenticated_transport(CLIENT)
 }
 
 fn client_expected() -> Expected {
@@ -188,7 +193,7 @@ fn a_confirmed_purchase_issues_a_credential_with_the_invoiced_credits() {
             &issuer.challenge(NOW).unwrap(),
         )
         .unwrap();
-    let response = issuer.handle(&signed, &request, NOW).unwrap();
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     let credential = client.finish(&[1; 16], &response, &env.config).unwrap();
     assert_eq!(credential.balance(), CREDITS);
 
@@ -227,7 +232,9 @@ fn only_an_explicitly_confirmed_payment_of_the_invoiced_amount_authorises() {
         .unwrap();
 
     let refuse = |expect: &dyn Fn(&IssueError) -> bool| {
-        let err = issuer.handle(&signed, &request, NOW).unwrap_err();
+        let err = issuer
+            .handle(&caller(), &signed, &request, NOW)
+            .unwrap_err();
         assert!(expect(&err), "{err}");
         assert_eq!(issuer.record(&[2; 16]).unwrap(), None, "nothing bound");
     };
@@ -243,7 +250,7 @@ fn only_an_explicitly_confirmed_payment_of_the_invoiced_amount_authorises() {
     refuse(&|e| matches!(e, IssueError::AmountMismatch { .. }));
 
     env.confirm(2);
-    let response = issuer.handle(&signed, &request, NOW).unwrap();
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     assert_eq!(
         client
             .finish(&[2; 16], &response, &env.config)
@@ -267,13 +274,15 @@ fn the_same_request_again_gets_the_same_stored_bytes() {
             &issuer.challenge(NOW).unwrap(),
         )
         .unwrap();
-    let first = issuer.handle(&signed, &request, NOW).unwrap();
+    let first = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     let record = issuer.record(&[4; 16]).unwrap().unwrap();
     // The first answer is lost; the client resends its stored request, later.
     let (stored_invoice, resent) = client.pending_request(&[4; 16]).unwrap();
     assert_eq!(stored_invoice, signed);
     assert!(same_request(&resent, &request));
-    let second = issuer.handle(&signed, &resent, NOW + 3_600).unwrap();
+    let second = issuer
+        .handle(&caller(), &signed, &resent, NOW + 3_600)
+        .unwrap();
     assert_eq!(first.to_bytes(), second.to_bytes());
     assert_eq!(issuer.record(&[4; 16]).unwrap().unwrap(), record);
     assert_eq!(
@@ -306,7 +315,7 @@ fn another_request_for_a_bound_or_issued_purchase_is_refused() {
         ..Fault::default()
     };
     assert!(matches!(
-        issuer.handle_with(&signed, &request, NOW, fault),
+        issuer.handle_with(&caller(), &signed, &request, NOW, fault),
         Err(IssueError::SimulatedCrash(CrashPoint::AfterBind))
     ));
     drop(issuer);
@@ -314,17 +323,17 @@ fn another_request_for_a_bound_or_issued_purchase_is_refused() {
     let bound = issuer.record(&[5; 16]).unwrap().unwrap();
     assert_eq!(bound.stage, Stage::Bound);
     assert!(matches!(
-        issuer.handle(&signed, &env.other_request(), NOW),
+        issuer.handle(&caller(), &signed, &env.other_request(), NOW),
         Err(IssueError::RequestMismatch)
     ));
     assert_eq!(issuer.record(&[5; 16]).unwrap().unwrap(), bound);
 
     // Issued.
-    issuer.handle(&signed, &request, NOW).unwrap();
+    issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     let issued = issuer.record(&[5; 16]).unwrap().unwrap();
     assert_eq!(issued.request_digest, bound.request_digest);
     assert!(matches!(
-        issuer.handle(&signed, &env.other_request(), NOW),
+        issuer.handle(&caller(), &signed, &env.other_request(), NOW),
         Err(IssueError::RequestMismatch)
     ));
     assert_eq!(issuer.record(&[5; 16]).unwrap().unwrap(), issued);
@@ -333,7 +342,7 @@ fn another_request_for_a_bound_or_issued_purchase_is_refused() {
     let mut other = invoice(5, CREDITS, &env.config);
     other.offer_id = "credits-40-b".into();
     assert!(matches!(
-        issuer.handle(&sign(&other), &request, NOW),
+        issuer.handle(&caller(), &sign(&other), &request, NOW),
         Err(IssueError::InvoiceMismatch)
     ));
 }
@@ -348,7 +357,7 @@ fn concurrent_different_requests_bind_exactly_one() {
     let results: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = requests
             .iter()
-            .map(|r| s.spawn(|| issuer.handle(&signed, r, NOW)))
+            .map(|r| s.spawn(|| issuer.handle(&caller(), &signed, r, NOW)))
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -377,7 +386,7 @@ fn concurrent_copies_of_one_request_all_get_the_same_bytes() {
     let request = env.other_request();
     let results: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..4)
-            .map(|_| s.spawn(|| issuer.handle(&signed, &request, NOW).unwrap()))
+            .map(|_| s.spawn(|| issuer.handle(&caller(), &signed, &request, NOW).unwrap()))
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -405,7 +414,7 @@ fn crash_after_bind_before_the_answer_is_saved() {
         ..Fault::default()
     };
     assert!(matches!(
-        issuer.handle_with(&signed, &request, NOW, fault),
+        issuer.handle_with(&caller(), &signed, &request, NOW, fault),
         Err(IssueError::SimulatedCrash(CrashPoint::AfterBind))
     ));
     drop(issuer);
@@ -420,7 +429,9 @@ fn crash_after_bind_before_the_answer_is_saved() {
     // The payment source is not asked again once the purchase is bound.
     env.payments.mark_pending([8; 16]);
     let (_, resent) = client.pending_request(&[8; 16]).unwrap();
-    let response = issuer.handle(&signed, &resent, NOW + 120).unwrap();
+    let response = issuer
+        .handle(&caller(), &signed, &resent, NOW + 120)
+        .unwrap();
     let record = issuer.record(&[8; 16]).unwrap().unwrap();
     assert_eq!(record.stage, Stage::Issued);
     assert_eq!(record.response, Some(hex::encode(response.to_bytes())));
@@ -452,7 +463,7 @@ fn crash_after_the_answer_is_saved_loses_only_the_reply() {
         ..Fault::default()
     };
     assert!(matches!(
-        issuer.handle_with(&signed, &request, NOW, fault),
+        issuer.handle_with(&caller(), &signed, &request, NOW, fault),
         Err(IssueError::SimulatedCrash(CrashPoint::AfterIssued))
     ));
     drop(issuer);
@@ -462,7 +473,7 @@ fn crash_after_the_answer_is_saved_loses_only_the_reply() {
     assert_eq!(record.stage, Stage::Issued);
     let stored = record.response.clone().unwrap();
     let (_, resent) = client.pending_request(&[9; 16]).unwrap();
-    let response = issuer.handle(&signed, &resent, NOW).unwrap();
+    let response = issuer.handle(&caller(), &signed, &resent, NOW).unwrap();
     assert_eq!(hex::encode(response.to_bytes()), stored);
     assert_eq!(issuer.record(&[9; 16]).unwrap().unwrap(), record);
     assert_eq!(
@@ -500,6 +511,7 @@ fn bind_save_faults_follow_the_commit_point() {
             .unwrap();
         let err = issuer
             .handle_with(
+                &caller(),
                 &signed,
                 &request,
                 NOW,
@@ -530,7 +542,7 @@ fn bind_save_faults_follow_the_commit_point() {
         let issuer = if unsettled {
             // Nothing more is saved until the store is opened again.
             assert!(matches!(
-                issuer.handle(&signed, &request, NOW),
+                issuer.handle(&caller(), &signed, &request, NOW),
                 Err(IssueError::Store(StoreError::Unsettled))
             ));
             drop(issuer);
@@ -540,11 +552,11 @@ fn bind_save_faults_follow_the_commit_point() {
         };
         if record_visible {
             assert!(matches!(
-                issuer.handle(&signed, &env.other_request(), NOW),
+                issuer.handle(&caller(), &signed, &env.other_request(), NOW),
                 Err(IssueError::RequestMismatch)
             ));
         }
-        let response = issuer.handle(&signed, &request, NOW).unwrap();
+        let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
         assert_eq!(
             client
                 .finish(&[purchase; 16], &response, &env.config)
@@ -578,6 +590,7 @@ fn issued_save_faults_release_nothing_until_the_answer_is_durable() {
             .unwrap();
         let err = issuer
             .handle_with(
+                &caller(),
                 &signed,
                 &request,
                 NOW,
@@ -604,7 +617,7 @@ fn issued_save_faults_release_nothing_until_the_answer_is_durable() {
                 assert_eq!(record.stage, Stage::Issued);
             }
         }
-        let response = issuer.handle(&signed, &request, NOW).unwrap();
+        let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
         if let Some(stored) = &record.response {
             assert_eq!(&hex::encode(response.to_bytes()), stored);
         }
@@ -640,7 +653,7 @@ fn a_restarted_client_resumes_the_same_request_before_and_after_sending() {
         client.begin(&signed_a, issuer.configuration(), &challenge),
         Err(ClientError::AlreadyStarted)
     ));
-    let response_a = issuer.handle(&signed_a, &resent_a, NOW).unwrap();
+    let response_a = issuer.handle(&caller(), &signed_a, &resent_a, NOW).unwrap();
     assert_eq!(
         client
             .finish(&[30; 16], &response_a, &env.config)
@@ -654,13 +667,17 @@ fn a_restarted_client_resumes_the_same_request_before_and_after_sending() {
     let request_b = client
         .begin(&signed_b, issuer.configuration(), &challenge)
         .unwrap();
-    let lost = issuer.handle(&signed_b, &request_b, NOW).unwrap();
+    let lost = issuer
+        .handle(&caller(), &signed_b, &request_b, NOW)
+        .unwrap();
     drop(client);
     drop(issuer);
     let client = env.client();
     let issuer = env.issuer();
     let (_, resent_b) = client.pending_request(&[31; 16]).unwrap();
-    let response_b = issuer.handle(&signed_b, &resent_b, NOW + 60).unwrap();
+    let response_b = issuer
+        .handle(&caller(), &signed_b, &resent_b, NOW + 60)
+        .unwrap();
     assert_eq!(lost.to_bytes(), response_b.to_bytes());
     assert_eq!(
         client
@@ -694,7 +711,7 @@ fn client_save_faults_hand_out_nothing_unsaved() {
     let request = client
         .begin(&signed, issuer.configuration(), &challenge)
         .unwrap();
-    let response = issuer.handle(&signed, &request, NOW).unwrap();
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
 
     // finish: the credential is not stored, the record stays pending, and a second finish
     // with the same answer completes it.
@@ -737,7 +754,7 @@ fn requests_for_other_credits_or_invalid_proofs_never_bind() {
         )
         .unwrap();
     assert!(matches!(
-        issuer.handle(&signed, &wrong_credits, NOW),
+        issuer.handle(&caller(), &signed, &wrong_credits, NOW),
         Err(IssueError::Moderator(guac::Error::Amount))
     ));
     assert_eq!(issuer.record(&[40; 16]).unwrap(), None);
@@ -750,12 +767,12 @@ fn requests_for_other_credits_or_invalid_proofs_never_bind() {
         PqCredentialRequest::from_parts(good.endorsement_type(), good.redemption(), &issuance)
             .unwrap();
     assert!(matches!(
-        issuer.handle(&signed, &tampered, NOW),
+        issuer.handle(&caller(), &signed, &tampered, NOW),
         Err(IssueError::Moderator(_))
     ));
     assert_eq!(issuer.record(&[40; 16]).unwrap(), None);
 
-    issuer.handle(&signed, &good, NOW).unwrap();
+    issuer.handle(&caller(), &signed, &good, NOW).unwrap();
     assert_eq!(
         issuer.record(&[40; 16]).unwrap().unwrap().stage,
         Stage::Issued
@@ -784,7 +801,7 @@ fn invoices_that_name_another_moderator_issuer_client_or_terms_are_refused() {
     .clone();
 
     let both = |inv: Vec<u8>, expect: &dyn Fn(&MappingError) -> bool| {
-        match issuer.handle(&inv, &request, NOW) {
+        match issuer.handle(&caller(), &inv, &request, NOW) {
             Err(IssueError::Invoice(e)) => assert!(expect(&e), "provider: {e}"),
             other => panic!("provider: {other:?}"),
         }
@@ -846,7 +863,7 @@ fn a_changed_or_missing_moderator_key_is_an_explicit_error() {
             &issuer.challenge(NOW).unwrap(),
         )
         .unwrap();
-    let response = issuer.handle(&signed, &request, NOW).unwrap();
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     drop(issuer);
 
     // The provider store refuses another key; nothing is answered under it.
@@ -960,7 +977,7 @@ fn a_missing_store_is_an_error_and_one_opener_holds_it() {
     ));
     env.confirm(1);
     assert!(matches!(
-        again.handle(&env.signed(1), &env.other_request(), NOW),
+        again.handle(&caller(), &env.signed(1), &env.other_request(), NOW),
         Err(IssueError::Store(StoreError::Missing(_)))
     ));
 }
@@ -995,7 +1012,7 @@ fn records_that_disagree_with_the_moderator_or_the_invoice_are_refused() {
     let request = client
         .begin(&signed, issuer.configuration(), &challenge)
         .unwrap();
-    let response = issuer.handle(&signed, &request, NOW).unwrap();
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
 
     // A provider record that names another Moderator key.
     let name = hex::encode([60u8; 16]);
@@ -1007,7 +1024,7 @@ fn records_that_disagree_with_the_moderator_or_the_invoice_are_refused() {
     let key = hex::encode(env.config.key_id());
     std::fs::write(&provider_record, text.replace(&key, &"ab".repeat(32))).unwrap();
     assert!(matches!(
-        issuer.handle(&signed, &request, NOW),
+        issuer.handle(&caller(), &signed, &request, NOW),
         Err(IssueError::ModeratorKeyChanged { .. })
     ));
 
@@ -1024,4 +1041,44 @@ fn records_that_disagree_with_the_moderator_or_the_invoice_are_refused() {
         client.finish(&[60; 16], &response, &env.config),
         Err(ClientError::WrongBalance { expected, got }) if expected == CREDITS + 1 && got == CREDITS
     ));
+}
+
+#[test]
+fn a_caller_the_invoice_does_not_name_is_refused_without_a_record() {
+    let env = Env::new("caller");
+    env.confirm(70);
+    let issuer = env.issuer();
+    let client = env.client();
+    let signed = env.signed(70);
+    let request = client
+        .begin(
+            &signed,
+            issuer.configuration(),
+            &issuer.challenge(NOW).unwrap(),
+        )
+        .unwrap();
+    let stranger = CallerContext::from_authenticated_transport([0xee; 32]);
+
+    // A paid purchase, a valid request, the wrong caller: refused, nothing recorded.
+    assert!(matches!(
+        issuer.handle(&stranger, &signed, &request, NOW),
+        Err(IssueError::CallerMismatch)
+    ));
+    assert_eq!(issuer.record(&[70; 16]).unwrap(), None);
+
+    // The named client gets it; the stranger still gets nothing, not even the stored answer.
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
+    let record = issuer.record(&[70; 16]).unwrap().unwrap();
+    assert!(matches!(
+        issuer.handle(&stranger, &signed, &request, NOW),
+        Err(IssueError::CallerMismatch)
+    ));
+    assert_eq!(issuer.record(&[70; 16]).unwrap().unwrap(), record);
+    assert_eq!(
+        client
+            .finish(&[70; 16], &response, &env.config)
+            .unwrap()
+            .balance(),
+        CREDITS
+    );
 }
