@@ -234,8 +234,13 @@ impl CreditClient {
         Ok((invoice, request))
     }
 
-    /// Finishes the credential from `response` and stores it. On a purchase already complete,
-    /// returns the stored credential.
+    /// Finishes the credential from `response` and stores it.
+    ///
+    /// On a purchase already complete, `response` is **not looked at**: the stored credential
+    /// is returned (once [`RecordDir::ensure_durable`] succeeds) whatever answer is passed, and
+    /// the record is not touched. A retry with the same, a resent or an unrelated answer gets
+    /// the same credential. This is the idempotent path; it does not check that `response` is
+    /// the answer that completed the purchase.
     pub fn finish(
         &self,
         purchase_id: &[u8; 16],

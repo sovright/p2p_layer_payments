@@ -40,7 +40,7 @@ Out of scope:
    - checks the payment;
    - verifies the request;
    - saves the record as `bound` to the request digest, saves the answer as `issued`, and only then releases it.
-4. **Credential.** The client finishes the credential, checks that its balance equals the invoiced credits, and stores it (`CreditClient::finish`).
+4. **Credential.** The client finishes the credential, checks that its balance equals the invoiced credits, and stores it (`CreditClient::finish`). On a purchase already complete, `finish` does not look at the answer it is given: it returns the stored credential (after syncing its record) and changes nothing, whatever answer is passed.
 
 ## Authorisation boundary: the caller context
 
@@ -97,12 +97,14 @@ Other rules:
 
 ## What the tests show, and under which assumptions
 
-The 20 tests show this: **with the provider record intact, one purchase got at most one released answer, for one request.** That held for:
+The 25 tests show this: **with the provider record intact, one purchase got at most one released answer, for one request.** That held for:
 - unpaid, pending, underpaid and overpaid purchases;
 - repeats of the same request, other requests and concurrent requests;
 - the wrong caller;
 - the four injected save faults and the two simulated crash points;
 - client and provider restarts.
+
+Five of them, added after the first review, cover narrower points: the client hands out a stored credential only once its record is synced; opening a store writes nothing; the Moderator key file is published whole or not at all and never over another; `finish` on a complete purchase ignores the answer it is given.
 
 That holds only under these assumptions:
 - **Caller.** The `CallerContext` is trustworthy (see above).

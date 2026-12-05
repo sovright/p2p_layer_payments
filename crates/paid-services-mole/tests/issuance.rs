@@ -1506,3 +1506,60 @@ fn creating_a_moderator_key_never_replaces_another_and_one_concurrent_creator_wi
     }
     assert_eq!(entries(&dir), vec![key]);
 }
+
+/// Documented behaviour, not a check of the answer: on a complete purchase `finish` does not
+/// look at the answer it is given. An answer to another request, which a pending purchase
+/// refuses, gets the stored credential back and leaves the record untouched.
+#[test]
+fn finish_on_a_complete_purchase_returns_the_stored_credential_whatever_the_answer() {
+    let env = Env::new("finish-ignores-answer");
+    env.confirm(91);
+    env.confirm(92);
+    let issuer = env.issuer();
+    let client = env.client();
+    let challenge = issuer.challenge(NOW).unwrap();
+    let (signed_a, signed_b) = (env.signed(91), env.signed(92));
+    let request_a = client
+        .begin(&signed_a, issuer.configuration(), &challenge)
+        .unwrap();
+    let request_b = client
+        .begin(&signed_b, issuer.configuration(), &challenge)
+        .unwrap();
+    let answer_a = issuer
+        .handle(&caller(), &signed_a, &request_a, NOW)
+        .unwrap();
+    let answer_b = issuer
+        .handle(&caller(), &signed_b, &request_b, NOW)
+        .unwrap();
+
+    // While pending, an answer to another request does not finish the purchase.
+    assert!(matches!(
+        client.finish(&[92; 16], &answer_a, &env.config),
+        Err(ClientError::Guac(_))
+    ));
+    assert_eq!(
+        client.record(&[92; 16]).unwrap().unwrap().stage,
+        ClientStage::Pending
+    );
+
+    let first = client.finish(&[91; 16], &answer_a, &env.config).unwrap();
+    let path = env
+        .client_dir
+        .join("records")
+        .join(format!("{}.json", hex::encode([91u8; 16])));
+    let on_disk = std::fs::read(&path).unwrap();
+    // Complete: the same answer and an unrelated one both get the stored credential.
+    for answer in [&answer_a, &answer_b] {
+        let again = client.finish(&[91; 16], answer, &env.config).unwrap();
+        assert_eq!(*again.to_storage_bytes(), *first.to_storage_bytes());
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+    }
+    // Purchase 92 still finishes with its own answer.
+    assert_eq!(
+        client
+            .finish(&[92; 16], &answer_b, &env.config)
+            .unwrap()
+            .balance(),
+        CREDITS
+    );
+}
