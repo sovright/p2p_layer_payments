@@ -1,0 +1,65 @@
+[package]
+name = "paid-services-mole"
+description = "Prototype: a mock-confirmed invoice payment authorises one guac post-quantum (VOLE-ACT) credential issuance, with durable records on both sides. Mock payment only."
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sovright/p2p_layer_payments"
+rust-version = "1.97"
+edition = "2021"
+publish = false
+
+# Its own workspace and Cargo.lock, outside the root workspace, the way guac keeps fuzz/.
+# guac is a git dependency and brings crates the root deny.toml (no git sources, no duplicate
+# versions) and cargo-vet store do not cover. Joining the root workspace would need that policy
+# changed or exemptions added; neither is done here. See README.md.
+[workspace]
+
+[dependencies]
+# sovright/guac PR #1 head (branch fix/pq-presentation-binding), not merged. guac pins
+# vole_in_rust to 91585686bb1fb947dd2ee566eb57a0abc873c2db (sovright/vole_in_rust PR #1 head).
+guac = { git = "https://github.com/sovright/guac", rev = "d7d6c8e44c0df0a5c76415c6b3d467137c265cbf" }
+paid-services-types = { path = "../paid-services-types" }
+ed25519-zebra = "4.2"
+hex = "0.4.3"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+# Same major as guac's own sha2, so no extra version enters the lock.
+sha2 = "0.11"
+thiserror = "2.0"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+# Copied from the root workspace's lints (themselves Zakura's, main cb148173).
+[lints.rust]
+unsafe_code = "deny"
+non_ascii_idents = "deny"
+rust_2021_compatibility = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+future_incompatible = { level = "warn", priority = -1 }
+missing_docs = "warn"
+
+[lints.clippy]
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+cast_ptr_alignment = "warn"
+fn_to_numeric_cast_any = "warn"
+checked_conversions = "warn"
+implicit_saturating_sub = "warn"
+invalid_upcast_comparisons = "warn"
+range_minus_one = "warn"
+range_plus_one = "warn"
+unnecessary_cast = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+try_err = "allow"
+double_must_use = "allow"
+redundant_field_names = "allow"
+fallible_impl_from = "warn"
+unwrap_in_result = "warn"
+result_large_err = "allow"
