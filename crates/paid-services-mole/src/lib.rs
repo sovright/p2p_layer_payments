@@ -1,9 +1,14 @@
 //! **Prototype: mock payment + real post-quantum credential issuance.**
 //!
-//! A purchase that a *mock* payment source confirms authorises exactly one guac
-//! post-quantum (VOLE-ACT) credential issuance by a real [`guac::pq::PqModerator`], and a
-//! real [`guac::pq::PqClient`] finishes the credential from the answer.
+//! A purchase that a *mock* payment source confirms authorises a guac post-quantum (VOLE-ACT)
+//! credential issuance by a real [`guac::pq::PqModerator`], and a real
+//! [`guac::pq::PqClient`] finishes the credential from the answer. The provider binds each
+//! purchase to its first valid request and releases answers only for that request. That one
+//! purchase yields one answer holds only under the assumptions the README lists; the tests
+//! are not evidence of general security or crash safety.
 //!
+//! - **Controlled local experiment only.** The provider trusts the caller's
+//!   [`provider::CallerContext`]; nothing authenticates it.
 //! - Nothing here observes a chain, opens a wallet or moves ZEC. [`payment::MockPaymentSource`]
 //!   is the only payment source, and it confirms what a test tells it to.
 //! - No transport: the client and the provider exchange bytes through the caller.
