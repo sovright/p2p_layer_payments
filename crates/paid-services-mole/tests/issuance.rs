@@ -18,8 +18,8 @@ use paid_services_mole::client::{ClientError, ClientStage, CreditClient};
 use paid_services_mole::mapping::{self, Expected, MappingError};
 use paid_services_mole::payment::{MockPaymentSource, PaymentStatus};
 use paid_services_mole::provider::{
-    create_moderator_key, load_moderator, CallerContext, CrashPoint, CreditIssuer, Fault,
-    IssueError, KeyFileError, ProviderSettings, Stage,
+    create_moderator_key, create_moderator_key_with, load_moderator, CallerContext, CrashPoint,
+    CreditIssuer, Fault, IssueError, KeyFault, KeyFileError, ProviderSettings, Stage,
 };
 use paid_services_mole::store::{SaveFault, StoreError};
 use paid_services_types::codec::{self, Invoice, Network, Terms};
@@ -1371,4 +1371,138 @@ fn opening_a_store_writes_nothing_and_a_missing_lock_or_marker_is_missing() {
     drop(env.issuer());
     assert_eq!(snapshot(&env.client_dir), client_before);
     assert_eq!(snapshot(&env.provider_dir), provider_before);
+}
+
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A key file is published whole or not at all: a write cut short or stopped before the link
+/// leaves nothing at the name and no temporary file, and a failure after the link is reported
+/// as "in place, not known durable", never as "nothing written".
+#[test]
+fn a_moderator_key_file_is_published_whole_or_not_at_all() {
+    use std::os::unix::fs::PermissionsExt;
+    let key = "moderator.key".to_string();
+    let dir = fresh_dir("key-partial");
+    let path = dir.join(&key);
+    for fault in [KeyFault::PartialWrite, KeyFault::BeforeLink] {
+        match create_moderator_key_with(&path, endpoint(), CONTEXT.to_vec(), Some(fault)) {
+            Err(KeyFileError::NotPublished { path: p, .. }) => assert_eq!(p, path),
+            other => panic!("{fault:?}: {:?}", other.map(|_| ())),
+        }
+        assert!(!path.exists(), "{fault:?}");
+        assert_eq!(entries(&dir), Vec::<String>::new(), "{fault:?}");
+    }
+    // A later attempt is not blocked by the failed ones.
+    let made = create_moderator_key(&path, endpoint(), CONTEXT.to_vec()).unwrap();
+    assert_eq!(
+        load_moderator(&path, endpoint(), CONTEXT.to_vec())
+            .unwrap()
+            .configuration()
+            .key_id(),
+        made.configuration().key_id()
+    );
+    assert_eq!(entries(&dir), vec![key.clone()]);
+
+    let dir = fresh_dir("key-after-link");
+    let path = dir.join(&key);
+    match create_moderator_key_with(
+        &path,
+        endpoint(),
+        CONTEXT.to_vec(),
+        Some(KeyFault::AfterLink),
+    ) {
+        Err(KeyFileError::NotDurable { path: p, .. }) => assert_eq!(p, path),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    // The whole key is in place, private, and nothing else is left.
+    load_moderator(&path, endpoint(), CONTEXT.to_vec()).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(entries(&dir), vec![key.clone()]);
+    assert!(matches!(
+        create_moderator_key(&path, endpoint(), CONTEXT.to_vec()),
+        Err(KeyFileError::AlreadyExists(_))
+    ));
+}
+
+/// Creating a key never replaces or removes one that is already there, and concurrent
+/// creators publish exactly one whole key. A reader racing them sees no key or the whole
+/// winning key, never a partial one.
+#[test]
+fn creating_a_moderator_key_never_replaces_another_and_one_concurrent_creator_wins() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+    let key = "moderator.key".to_string();
+
+    // A key made by someone else is left byte for byte as it was.
+    let dir = fresh_dir("key-existing");
+    let path = dir.join(&key);
+    create_moderator_key(&path, endpoint(), CONTEXT.to_vec()).unwrap();
+    let theirs = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        create_moderator_key(&path, endpoint(), CONTEXT.to_vec()),
+        Err(KeyFileError::AlreadyExists(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    assert_eq!(entries(&dir), vec![key.clone()]);
+
+    let dir = fresh_dir("key-concurrent");
+    let path = Arc::new(dir.join(&key));
+    const CREATORS: usize = 8;
+    let barrier = Arc::new(Barrier::new(CREATORS + 1));
+    let done = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (path, barrier, done) = (Arc::clone(&path), Arc::clone(&barrier), Arc::clone(&done));
+        std::thread::spawn(move || {
+            barrier.wait();
+            loop {
+                match load_moderator(&path, endpoint(), CONTEXT.to_vec()) {
+                    Ok(m) => return Some(m.configuration().key_id()),
+                    Err(KeyFileError::Missing(_)) if done.load(Ordering::SeqCst) => return None,
+                    Err(KeyFileError::Missing(_)) => continue,
+                    Err(other) => panic!("the reader saw {other}"),
+                }
+            }
+        })
+    };
+    let creators: Vec<_> = (0..CREATORS)
+        .map(|_| {
+            let (path, barrier) = (Arc::clone(&path), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                create_moderator_key(&path, endpoint(), CONTEXT.to_vec())
+                    .map(|m| m.configuration().key_id())
+            })
+        })
+        .collect();
+    let results: Vec<_> = creators.into_iter().map(|h| h.join().unwrap()).collect();
+    done.store(true, Ordering::SeqCst);
+    let seen = reader.join().unwrap();
+
+    let winners: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(winners.len(), 1, "{results:?}");
+    for r in &results {
+        assert!(
+            matches!(r, Ok(_) | Err(KeyFileError::AlreadyExists(_))),
+            "{r:?}"
+        );
+    }
+    let published = load_moderator(&path, endpoint(), CONTEXT.to_vec())
+        .unwrap()
+        .configuration()
+        .key_id();
+    assert_eq!(&published, winners[0]);
+    if let Some(seen) = seen {
+        assert_eq!(seen, published);
+    }
+    assert_eq!(entries(&dir), vec![key]);
 }

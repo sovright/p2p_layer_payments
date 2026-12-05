@@ -93,6 +93,7 @@ Other rules:
 - **A missing store is an error.** `open` refuses a directory without its lock file or marker and never starts an empty store. Opening creates nothing, not even the lock file (only `create_store` makes it), so a directory that is not a store is left as it was. A records directory that goes away is reported, not read as "no record".
 - **One opener.** The store holds an exclusive lock file. Within the process, one purchase decision runs at a time.
 - **Key loss.** `load_moderator` reports a missing key file and never makes a new key in its place. `create_moderator_key` refuses to overwrite.
+- **Key file.** `create_moderator_key` writes the whole key to a new temporary file next to the key path (`NAME.tmp.PID.N`, mode 0600) and syncs it, then hard-links it to the key path. The link is the commit point: it fails if the path exists, so a key made by someone else is never replaced, and a reader finds no file or the whole key. Before the link: `NotPublished`, nothing at the path. Path taken: `AlreadyExists`, that file untouched. Other link error: `PublishUnknown`. After the link (removing the temporary name or syncing the directory failed): `NotDurable`, the key is in place. Only the call's own temporary file is removed; a crash can leave one behind, and it is never read as the key. Needs a filesystem with hard links.
 
 ## What the tests show, and under which assumptions
 

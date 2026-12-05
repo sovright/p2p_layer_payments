@@ -26,9 +26,10 @@
 //! Every record is synced ([`RecordDir::ensure_durable`]) before it is acted on, so a record
 //! left by a save that ended in [`StoreError::NotDurable`] is made durable first.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use guac::pq::{
@@ -192,10 +193,38 @@ pub enum KeyFileError {
     /// under the old key would stop working.
     #[error("Moderator key file {}: missing; not making a new key in its place", .0.display())]
     Missing(PathBuf),
-    /// [`create_moderator_key`] found a file there.
+    /// [`create_moderator_key`] found a file there. That file is left as it is.
     #[error("Moderator key file {}: already exists", .0.display())]
     AlreadyExists(PathBuf),
-    /// The file is not a 32-byte key (for example a write cut short).
+    /// [`create_moderator_key`] stopped before the key was linked into place: nothing was
+    /// published at `path`. Its temporary file was removed, unless `reason` says otherwise.
+    #[error("Moderator key file {}: not made ({reason}); nothing was published there", path.display())]
+    NotPublished {
+        /// The key file.
+        path: PathBuf,
+        /// What failed.
+        reason: String,
+    },
+    /// Linking the key into place failed with an error other than "exists": whether `path`
+    /// now holds the new key is not known. Nothing at `path` was removed.
+    #[error("Moderator key file {}: linking the key into place failed ({reason}); whether it now holds the new key is not known. Nothing there was removed; load it to check", path.display())]
+    PublishUnknown {
+        /// The key file.
+        path: PathBuf,
+        /// What failed.
+        reason: String,
+    },
+    /// The whole key is at `path` (the link succeeded), but removing the temporary name or
+    /// syncing the directory failed afterwards, so a crash may still lose it.
+    #[error("Moderator key file {}: in place, but not known to be durable ({reason})", path.display())]
+    NotDurable {
+        /// The key file.
+        path: PathBuf,
+        /// What failed.
+        reason: String,
+    },
+    /// The file is not a 32-byte key (for example one cut short by an earlier version, or
+    /// written by something else).
     #[error("Moderator key file {}: not a {SECRET_KEY_BYTES}-byte key", .0.display())]
     Malformed(PathBuf),
     /// Group or other users can access the key file (Unix).
@@ -209,35 +238,168 @@ pub enum KeyFileError {
     Moderator(guac::Error),
 }
 
-/// Makes a new Moderator key (no endorsements required) and writes its secret to `path`,
+/// Where [`create_moderator_key_with`] fails on purpose. A test hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFault {
+    /// Half the key is written to the temporary file, then the write reports an error.
+    PartialWrite,
+    /// The temporary file is written and synced, then an error is reported before the link.
+    BeforeLink,
+    /// The key is linked into place and the directory synced, then an error is reported.
+    AfterLink,
+}
+
+static KEY_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Makes a new Moderator key (no endorsements required) and publishes its secret at `path`,
 /// which must not exist. Mode 0600 on Unix.
+///
+/// The key is written in full to a new temporary file next to `path` and synced, then hard
+/// linked to `path`. **The link is the commit point**: it is atomic and fails if `path`
+/// exists, so a key made by someone else is never replaced and a reader finds either no file
+/// or the whole key. Then the temporary name is removed and the directory synced.
+/// - Stopped before the link: [`KeyFileError::NotPublished`]; nothing is at `path`.
+/// - `path` exists: [`KeyFileError::AlreadyExists`]; that file is left as it is.
+/// - The link fails otherwise: [`KeyFileError::PublishUnknown`].
+/// - After the link: [`KeyFileError::NotDurable`]; the whole key is at `path`.
+///
+/// Only this call's own temporary file (`NAME.tmp.PID.N`) is ever removed. A crash can leave
+/// one behind; it is never read as the key. The filesystem must support hard links.
 pub fn create_moderator_key(
     path: &Path,
     endpoint: Url,
     context: Vec<u8>,
 ) -> Result<PqModerator, KeyFileError> {
+    create_moderator_key_with(path, endpoint, context, None)
+}
+
+/// [`create_moderator_key`], failing on purpose at `fault`. A test hook.
+pub fn create_moderator_key_with(
+    path: &Path,
+    endpoint: Url,
+    context: Vec<u8>,
+    fault: Option<KeyFault>,
+) -> Result<PqModerator, KeyFileError> {
     let moderator = PqModerator::generate(endpoint, context, PqEndorsementPolicy::NotRequired)
         .map_err(KeyFileError::Moderator)?;
-    let io = |e: std::io::Error| KeyFileError::Io(path.to_path_buf(), e.to_string());
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let secret = moderator.to_secret_bytes();
+    let (tmp, mut file) = new_key_tmp(path)?;
+    let written = match fault {
+        Some(KeyFault::PartialWrite) => {
+            file.write_all(&secret[..SECRET_KEY_BYTES / 2])
+                .and_then(|()| {
+                    Err(std::io::Error::other(
+                        "injected failure halfway through the write",
+                    ))
+                })
+        }
+        _ => file
+            .write_all(&secret[..])
+            .and_then(|()| file.sync_all())
+            .and_then(|()| match fault {
+                Some(KeyFault::BeforeLink) => {
+                    Err(std::io::Error::other("injected failure before the link"))
+                }
+                _ => Ok(()),
+            }),
+    };
+    drop(file);
+    if let Err(e) = written {
+        return Err(KeyFileError::NotPublished {
+            path: path.to_path_buf(),
+            reason: discard_tmp(&tmp, format!("{}: {e}", tmp.display())),
+        });
     }
-    let mut f = options.open(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => KeyFileError::AlreadyExists(path.to_path_buf()),
-        _ => io(e),
-    })?;
-    f.write_all(&*moderator.to_secret_bytes()).map_err(io)?;
-    f.sync_all().map_err(io)?;
+    if let Err(e) = std::fs::hard_link(&tmp, path) {
+        let exists = e.kind() == std::io::ErrorKind::AlreadyExists;
+        // Removing the temporary name never touches `path`: a link made there keeps the data.
+        return Err(match (exists, std::fs::remove_file(&tmp)) {
+            (true, Ok(())) => KeyFileError::AlreadyExists(path.to_path_buf()),
+            (true, Err(r)) => KeyFileError::NotPublished {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "{e}; removing the temporary file {} also failed ({r}); it is left behind",
+                    tmp.display()
+                ),
+            },
+            (false, removed) => KeyFileError::PublishUnknown {
+                path: path.to_path_buf(),
+                reason: tmp_outcome(&tmp, e.to_string(), removed),
+            },
+        });
+    }
+    // Commit point: `path` holds the whole key.
+    let mut problems = Vec::new();
+    if let Err(e) = std::fs::remove_file(&tmp) {
+        problems.push(format!(
+            "removing the temporary file {}: {e}",
+            tmp.display()
+        ));
+    }
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(io)?;
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            problems.push(format!("syncing {}: {e}", dir.display()));
+        }
+    }
+    if fault == Some(KeyFault::AfterLink) {
+        problems.push("injected failure after the link".into());
+    }
+    if !problems.is_empty() {
+        return Err(KeyFileError::NotDurable {
+            path: path.to_path_buf(),
+            reason: problems.join("; "),
+        });
     }
     Ok(moderator)
+}
+
+/// A temporary file next to `path` that this call created (never an existing one), mode 0600.
+fn new_key_tmp(path: &Path) -> Result<(PathBuf, File), KeyFileError> {
+    let not_published = |reason: String| KeyFileError::NotPublished {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| not_published("the path has no file name".into()))?;
+    // A name taken by a file left from an earlier process with the same id is skipped.
+    for _ in 0..16 {
+        let mut tmp_name = name.to_owned();
+        tmp_name.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            KEY_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = path.with_file_name(tmp_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(not_published(format!("{}: {e}", tmp.display()))),
+        }
+    }
+    Err(not_published("no unused temporary file name".into()))
+}
+
+/// Removes this call's temporary file; `reason`, plus a note if that failed.
+fn discard_tmp(tmp: &Path, reason: String) -> String {
+    tmp_outcome(tmp, reason, std::fs::remove_file(tmp))
+}
+
+fn tmp_outcome(tmp: &Path, reason: String, removed: std::io::Result<()>) -> String {
+    match removed {
+        Ok(()) => reason,
+        Err(e) => format!(
+            "{reason}; removing the temporary file {} also failed ({e}); it is left behind",
+            tmp.display()
+        ),
+    }
 }
 
 /// Reads the Moderator key at `path`. A missing file is [`KeyFileError::Missing`].
