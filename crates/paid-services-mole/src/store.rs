@@ -3,8 +3,11 @@
 //! Layout: `DIR/store.json` (the marker), `DIR/lock`, `DIR/records/NAME.json`.
 //!
 //! - **A missing store is an error.** [`RecordDir::open`] refuses a directory without its
-//!   marker ([`StoreError::Missing`]); it never starts an empty store in its place. Only
-//!   [`RecordDir::create`] makes one, and it refuses an existing directory.
+//!   lock file or marker ([`StoreError::Missing`]); it never starts an empty store in its
+//!   place. Only [`RecordDir::create`] makes one, and it refuses an existing directory.
+//! - **Opening writes nothing.** [`RecordDir::open`] creates no file, not even the lock file:
+//!   that is made by [`RecordDir::create`] only. A directory that is not a store is left as it
+//!   was.
 //! - **A missing record is "no record" only while the records directory exists.** If the
 //!   directory itself has gone, [`RecordDir::load`] reports [`StoreError::Missing`].
 //! - **Private to the user (Unix).** Directories are created 0700 and files 0600, whatever
@@ -40,7 +43,8 @@ use serde::{de::DeserializeOwned, Serialize};
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum StoreError {
-    /// The store directory, its marker or its records directory does not exist.
+    /// The store directory, its lock file, its marker or its records directory does not
+    /// exist.
     #[error("store {}: missing (never created, or removed); not starting an empty store", .0.display())]
     Missing(PathBuf),
     /// [`RecordDir::create`] found the directory already there.
@@ -138,7 +142,7 @@ impl RecordDir {
         }
         let records = root.join("records");
         create_private_dir(&records).map_err(|e| io_err(&records, e))?;
-        let dir = Self::lock(root)?;
+        let dir = Self::lock(root, true)?;
         write_synced(&root.join(MARKER), marker, None)?;
         sync_dir(root).map_err(|e| io_err(root, e))?;
         if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -148,13 +152,14 @@ impl RecordDir {
         Ok(())
     }
 
-    /// Takes the lock, then reads the marker.
+    /// Takes the lock, then reads the marker. Creates nothing: a missing lock file is
+    /// [`StoreError::Missing`].
     pub fn open<M: DeserializeOwned>(root: &Path) -> Result<(Self, M), StoreError> {
         if !root.is_dir() {
             return Err(StoreError::Missing(root.to_path_buf()));
         }
         check_private(root, &fs::metadata(root).map_err(|e| io_err(root, e))?)?;
-        let dir = Self::lock(root)?;
+        let dir = Self::lock(root, false)?;
         // The store owns the lock before anything is read, so a failed read unlocks too.
         let marker = match read_json(&root.join(MARKER))? {
             Some(m) => m,
@@ -168,16 +173,24 @@ impl RecordDir {
         Ok((dir, marker))
     }
 
-    fn lock(root: &Path) -> Result<Self, StoreError> {
+    /// Opens and locks `root/lock`. Only `create` makes the file; without it a missing lock
+    /// file is [`StoreError::Missing`].
+    fn lock(root: &Path, create: bool) -> Result<Self, StoreError> {
         let path = root.join("lock");
         let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
+        options.create(create).truncate(false).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let lock = options.open(&path).map_err(|e| io_err(&path, e))?;
+        let lock = match options.open(&path) {
+            Ok(lock) => lock,
+            Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::Missing(path))
+            }
+            Err(e) => return Err(io_err(&path, e)),
+        };
         check_private(&path, &lock.metadata().map_err(|e| io_err(&path, e))?)?;
         match lock.try_lock() {
             Ok(()) => {}

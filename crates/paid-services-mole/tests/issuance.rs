@@ -1274,3 +1274,101 @@ fn a_stored_credential_is_handed_out_only_once_durable() {
     assert_eq!(hex::encode(&*from_credential.to_storage_bytes()), stored);
     assert_eq!(client.record(&[90; 16]).unwrap().unwrap(), record);
 }
+
+/// Everything `open` could have changed under `root`: each entry's kind, mode, length, mtime
+/// and contents, including the directory's own.
+type Snapshot = Vec<(String, bool, u32, u64, std::time::SystemTime, Vec<u8>)>;
+
+fn snapshot(root: &std::path::Path) -> Snapshot {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                stack.push(entry.unwrap().path());
+            }
+        }
+        let contents = if meta.is_file() {
+            std::fs::read(&path).unwrap()
+        } else {
+            Vec::new()
+        };
+        out.push((
+            path.strip_prefix(root).unwrap().display().to_string(),
+            meta.is_dir(),
+            meta.permissions().mode(),
+            meta.len(),
+            meta.modified().unwrap(),
+            contents,
+        ));
+    }
+    out.sort();
+    out
+}
+
+/// `open` creates nothing: not in a private directory that is not a store, not in a store
+/// whose lock file or marker is gone, and not in a normal store. (Files are moved aside, not
+/// deleted.)
+#[test]
+fn opening_a_store_writes_nothing_and_a_missing_lock_or_marker_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("open-writes-nothing");
+    let open_issuer = |dir: &std::path::Path| {
+        CreditIssuer::open(
+            dir,
+            moderator_from(&MODERATOR_SECRET),
+            settings(),
+            Arc::clone(&env.payments),
+        )
+        .map(|_| ())
+    };
+
+    // A private directory that is not a store.
+    let plain = env.client_dir.with_file_name("not-a-store");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(plain.join("notes.txt"), b"not a store").unwrap();
+    let before = snapshot(&plain);
+    assert!(matches!(
+        CreditClient::open(&plain, client_expected()),
+        Err(ClientError::Store(StoreError::Missing(_)))
+    ));
+    assert!(matches!(
+        open_issuer(&plain),
+        Err(IssueError::Store(StoreError::Missing(_)))
+    ));
+    assert_eq!(snapshot(&plain), before);
+
+    // A store without its lock file.
+    let lock = env.client_dir.join("lock");
+    let lock_aside = env.client_dir.with_file_name("client-lock.aside");
+    std::fs::rename(&lock, &lock_aside).unwrap();
+    let before = snapshot(&env.client_dir);
+    match CreditClient::open(&env.client_dir, client_expected()) {
+        Err(ClientError::Store(StoreError::Missing(path))) => assert_eq!(path, lock),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    assert_eq!(snapshot(&env.client_dir), before);
+    std::fs::rename(&lock_aside, &lock).unwrap();
+
+    // A store without its marker.
+    let marker = env.provider_dir.join("store.json");
+    let marker_aside = env.provider_dir.with_file_name("provider-store.json.aside");
+    std::fs::rename(&marker, &marker_aside).unwrap();
+    let before = snapshot(&env.provider_dir);
+    assert!(matches!(
+        open_issuer(&env.provider_dir),
+        Err(IssueError::Store(StoreError::Missing(_)))
+    ));
+    assert_eq!(snapshot(&env.provider_dir), before);
+    std::fs::rename(&marker_aside, &marker).unwrap();
+
+    // A normal store opens, and opening it writes nothing either.
+    let (client_before, provider_before) = (snapshot(&env.client_dir), snapshot(&env.provider_dir));
+    drop(env.client());
+    drop(env.issuer());
+    assert_eq!(snapshot(&env.client_dir), client_before);
+    assert_eq!(snapshot(&env.provider_dir), provider_before);
+}

@@ -90,7 +90,7 @@ Records are written as temp file → fsync → rename → directory fsync, as th
 | `NotDurable` | renamed, directory sync failed | the file holds the new record; nothing released; every record is synced again before it is acted on |
 
 Other rules:
-- **A missing store is an error.** `open` refuses a directory without its marker and never starts an empty store. A records directory that goes away is reported, not read as "no record".
+- **A missing store is an error.** `open` refuses a directory without its lock file or marker and never starts an empty store. Opening creates nothing, not even the lock file (only `create_store` makes it), so a directory that is not a store is left as it was. A records directory that goes away is reported, not read as "no record".
 - **One opener.** The store holds an exclusive lock file. Within the process, one purchase decision runs at a time.
 - **Key loss.** `load_moderator` reports a missing key file and never makes a new key in its place. `create_moderator_key` refuses to overwrite.
 
