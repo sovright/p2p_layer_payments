@@ -916,6 +916,12 @@ fn a_changed_or_missing_moderator_key_is_an_explicit_error() {
     );
     let short = dir.join("short.key");
     std::fs::write(&short, [1u8; 31]).unwrap();
+    #[cfg(unix)]
+    {
+        // Private, so that the length check is the one that answers.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     assert!(matches!(
         load_moderator(&short, endpoint(), CONTEXT.to_vec()),
         Err(KeyFileError::Malformed(_))
@@ -1081,4 +1087,114 @@ fn a_caller_the_invoice_does_not_name_is_refused_without_a_record() {
             .balance(),
         CREDITS
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_directories_and_files_are_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let chmod =
+        |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let env = Env::new("perms");
+    env.confirm(80);
+    let issuer = env.issuer();
+    let client = env.client();
+    let signed = env.signed(80);
+    let name = hex::encode([80u8; 16]);
+
+    // A stale temporary file with wide bits does not pass them on.
+    let stale = env
+        .client_dir
+        .join("records")
+        .join(format!("{name}.json.tmp"));
+    std::fs::write(&stale, b"stale").unwrap();
+    chmod(&stale, 0o644);
+    let challenge = issuer.challenge(NOW).unwrap();
+    let request = client
+        .begin(&signed, issuer.configuration(), &challenge)
+        .unwrap();
+    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
+    assert_eq!(
+        client
+            .finish(&[80; 16], &response, &env.config)
+            .unwrap()
+            .balance(),
+        CREDITS
+    );
+    // A save stopped before its rename leaves a private temporary file.
+    let signed_81 = env.signed(81);
+    assert!(client
+        .begin_with(
+            &signed_81,
+            issuer.configuration(),
+            &challenge,
+            Some(SaveFault::BeforeRename)
+        )
+        .is_err());
+    let left = env
+        .client_dir
+        .join("records")
+        .join(format!("{}.json.tmp", hex::encode([81u8; 16])));
+
+    for root in [&env.provider_dir, &env.client_dir] {
+        assert_eq!(mode(root), 0o700, "{}", root.display());
+        assert_eq!(mode(&root.join("records")), 0o700);
+        assert_eq!(mode(&root.join("store.json")), 0o600);
+        assert_eq!(mode(&root.join("lock")), 0o600);
+        assert_eq!(
+            mode(&root.join("records").join(format!("{name}.json"))),
+            0o600
+        );
+    }
+    assert_eq!(mode(&left), 0o600);
+    drop(issuer);
+    drop(client);
+
+    // Stores and records that group or other users can reach are refused.
+    let client_records = env.client_dir.join("records");
+    chmod(&client_records, 0o770);
+    assert!(matches!(
+        CreditClient::open(&env.client_dir, client_expected()),
+        Err(ClientError::Store(StoreError::Permissions {
+            mode: 0o770,
+            ..
+        }))
+    ));
+    chmod(&client_records, 0o700);
+    let client = env.client();
+    let record = client_records.join(format!("{name}.json"));
+    chmod(&record, 0o640);
+    assert!(matches!(
+        client.record(&[80; 16]),
+        Err(ClientError::Store(StoreError::Permissions {
+            mode: 0o640,
+            ..
+        }))
+    ));
+    chmod(&env.provider_dir, 0o750);
+    assert!(matches!(
+        CreditIssuer::open(
+            &env.provider_dir,
+            moderator_from(&MODERATOR_SECRET),
+            settings(),
+            Arc::clone(&env.payments)
+        ),
+        Err(IssueError::Store(StoreError::Permissions {
+            mode: 0o750,
+            ..
+        }))
+    ));
+
+    // The Moderator key file too.
+    let dir = fresh_dir("key-perms");
+    let key = dir.join("moderator.key");
+    create_moderator_key(&key, endpoint(), CONTEXT.to_vec()).unwrap();
+    assert_eq!(mode(&key), 0o600);
+    chmod(&key, 0o640);
+    assert!(matches!(
+        load_moderator(&key, endpoint(), CONTEXT.to_vec()),
+        Err(KeyFileError::Permissions(_, 0o640))
+    ));
 }

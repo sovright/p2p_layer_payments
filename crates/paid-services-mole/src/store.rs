@@ -7,6 +7,13 @@
 //!   [`RecordDir::create`] makes one, and it refuses an existing directory.
 //! - **A missing record is "no record" only while the records directory exists.** If the
 //!   directory itself has gone, [`RecordDir::load`] reports [`StoreError::Missing`].
+//! - **Private to the user (Unix).** Directories are created 0700 and files 0600, whatever
+//!   the umask; every temporary file is set to 0600 before it is written, so a stale one left
+//!   with wider bits cannot pass them on through the rename. [`RecordDir::open`] and
+//!   [`RecordDir::load`] refuse a directory or file that group or other users can access
+//!   ([`StoreError::Permissions`]). This keeps other local users out; it is not encryption:
+//!   records are plain JSON, and secrets in them are only hex-encoded. Owner and ACLs are not
+//!   checked. On other platforms none of this is enforced.
 //! - **One writer.** The store holds an exclusive lock on `DIR/lock` for as long as it lives
 //!   ([`StoreError::Locked`] for a second opener, in this or another process).
 //!
@@ -24,7 +31,7 @@
 //!   repeats the sync; callers run it before they act on a record.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,6 +46,14 @@ pub enum StoreError {
     /// [`RecordDir::create`] found the directory already there.
     #[error("store {}: already exists", .0.display())]
     AlreadyExists(PathBuf),
+    /// A store directory or file can be accessed by group or other users (Unix).
+    #[error("{}: mode {mode:o} lets group or other users in; a store needs 0700 directories and 0600 files", path.display())]
+    Permissions {
+        /// The directory or file.
+        path: PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
     /// Another opener holds the lock.
     #[error("store {}: locked by another opener", .0.display())]
     Locked(PathBuf),
@@ -114,7 +129,7 @@ const MARKER: &str = "store.json";
 impl RecordDir {
     /// Creates a new store holding `marker`. Refuses an existing directory.
     pub fn create<M: Serialize>(root: &Path, marker: &M) -> Result<(), StoreError> {
-        match fs::create_dir(root) {
+        match create_private_dir(root) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(StoreError::AlreadyExists(root.to_path_buf()))
@@ -122,7 +137,7 @@ impl RecordDir {
             Err(e) => return Err(io_err(root, e)),
         }
         let records = root.join("records");
-        fs::create_dir(&records).map_err(|e| io_err(&records, e))?;
+        create_private_dir(&records).map_err(|e| io_err(&records, e))?;
         let dir = Self::lock(root)?;
         write_synced(&root.join(MARKER), marker, None)?;
         sync_dir(root).map_err(|e| io_err(root, e))?;
@@ -138,6 +153,7 @@ impl RecordDir {
         if !root.is_dir() {
             return Err(StoreError::Missing(root.to_path_buf()));
         }
+        check_private(root, &fs::metadata(root).map_err(|e| io_err(root, e))?)?;
         let dir = Self::lock(root)?;
         // The store owns the lock before anything is read, so a failed read unlocks too.
         let marker = match read_json(&root.join(MARKER))? {
@@ -147,17 +163,22 @@ impl RecordDir {
         if !dir.records.is_dir() {
             return Err(StoreError::Missing(dir.records.clone()));
         }
+        let records_meta = fs::metadata(&dir.records).map_err(|e| io_err(&dir.records, e))?;
+        check_private(&dir.records, &records_meta)?;
         Ok((dir, marker))
     }
 
     fn lock(root: &Path) -> Result<Self, StoreError> {
         let path = root.join("lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|e| io_err(&path, e))?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(&path).map_err(|e| io_err(&path, e))?;
+        check_private(&path, &lock.metadata().map_err(|e| io_err(&path, e))?)?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(StoreError::Locked(root.to_path_buf())),
@@ -242,16 +263,47 @@ fn io_err(path: &Path, e: std::io::Error) -> StoreError {
     }
 }
 
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Refuses a directory or file that group or other users can access (Unix only).
+pub(crate) fn check_private(path: &Path, meta: &fs::Metadata) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(StoreError::Permissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, meta);
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir).and_then(|d| d.sync_all())
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, StoreError> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
+    let mut file = match File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_err(path, e)),
     };
+    check_private(path, &file.metadata().map_err(|e| io_err(path, e))?)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| io_err(path, e))?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|e| StoreError::Corrupt {
@@ -284,6 +336,13 @@ fn write_synced<T: Serialize>(
         options.mode(0o600);
     }
     let mut f = options.open(&tmp).map_err(tmp_err)?;
+    // `mode` applies only when the file is created; a stale temporary file keeps its bits.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(tmp_err)?;
+    }
     f.write_all(&bytes).map_err(tmp_err)?;
     f.sync_all().map_err(tmp_err)?;
     drop(f);

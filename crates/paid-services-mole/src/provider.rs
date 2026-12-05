@@ -198,6 +198,9 @@ pub enum KeyFileError {
     /// The file is not a 32-byte key (for example a write cut short).
     #[error("Moderator key file {}: not a {SECRET_KEY_BYTES}-byte key", .0.display())]
     Malformed(PathBuf),
+    /// Group or other users can access the key file (Unix).
+    #[error("Moderator key file {}: mode {:o} lets group or other users in; expected 0600", .0.display(), .1)]
+    Permissions(PathBuf, u32),
     /// Another I/O error.
     #[error("Moderator key file {}: {}", .0.display(), .1)]
     Io(PathBuf, String),
@@ -243,10 +246,20 @@ pub fn load_moderator(
     endpoint: Url,
     context: Vec<u8>,
 ) -> Result<PqModerator, KeyFileError> {
-    let bytes = guac::zeroize::Zeroizing::new(std::fs::read(path).map_err(|e| match e.kind() {
+    use std::io::Read;
+    let io = |e: std::io::Error| KeyFileError::Io(path.to_path_buf(), e.to_string());
+    let mut file = std::fs::File::open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => KeyFileError::Missing(path.to_path_buf()),
-        _ => KeyFileError::Io(path.to_path_buf(), e.to_string()),
-    })?);
+        _ => io(e),
+    })?;
+    match crate::store::check_private(path, &file.metadata().map_err(io)?) {
+        Err(StoreError::Permissions { mode, .. }) => {
+            return Err(KeyFileError::Permissions(path.to_path_buf(), mode))
+        }
+        other => other.map_err(|e| KeyFileError::Io(path.to_path_buf(), e.to_string()))?,
+    }
+    let mut bytes = guac::zeroize::Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes).map_err(io)?;
     let secret: &[u8; SECRET_KEY_BYTES] = bytes
         .as_slice()
         .try_into()
