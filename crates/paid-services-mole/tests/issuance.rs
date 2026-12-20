@@ -608,14 +608,18 @@ fn nullifier_save_faults_follow_the_commit_point() {
     }
 }
 
-/// Save faults at the record save: no answer is released, and the next call answers. A record
-/// that landed but is not known durable is answered from, not made again.
+/// Each save fault at the purchase record: no answer is released until the record is
+/// durable. A record that landed is answered from (even by a provider whose store refuses
+/// saves until reopened), never made again.
 #[test]
 fn record_save_faults_release_nothing_until_the_answer_is_durable() {
-    for (i, fault) in [SaveFault::BeforeRename, SaveFault::AfterRename]
-        .into_iter()
-        .enumerate()
-    {
+    let cases = [
+        (SaveFault::BeforeRename, false, false),
+        (SaveFault::RenameFails, false, true),
+        (SaveFault::RenameFailsAfterReplacing, true, true),
+        (SaveFault::AfterRename, true, false),
+    ];
+    for (i, (fault, record_visible, unsettled)) in cases.into_iter().enumerate() {
         let env = Env::new(&format!("record-fault-{i}"));
         let purchase = 20 + i as u8;
         env.confirm(purchase);
@@ -635,35 +639,59 @@ fn record_save_faults_release_nothing_until_the_answer_is_durable() {
                 },
             )
             .unwrap_err();
-        let record = issuer.record(&[purchase; 16]).unwrap();
-        match fault {
+        let expected = match fault {
             SaveFault::BeforeRename => {
-                assert!(matches!(
-                    err,
-                    IssueError::Store(StoreError::NotSaved { .. })
-                ));
-                assert_eq!(record, None);
+                matches!(err, IssueError::Store(StoreError::NotSaved { .. }))
             }
-            _ => {
-                assert!(matches!(
-                    err,
-                    IssueError::Store(StoreError::NotDurable { .. })
-                ));
-                assert!(record.is_some());
+            SaveFault::RenameFails | SaveFault::RenameFailsAfterReplacing => {
+                matches!(err, IssueError::Store(StoreError::RenameFailed { .. }))
             }
-        }
+            SaveFault::AfterRename => {
+                matches!(err, IssueError::Store(StoreError::NotDurable { .. }))
+            }
+        };
+        assert!(expected, "{fault:?}: {err}");
+        let record = issuer.record(&[purchase; 16]).unwrap();
+        assert_eq!(record.is_some(), record_visible, "{fault:?}");
+
+        let issuer = match (unsettled, record_visible) {
+            (true, false) => {
+                // The top-up needs a save, which waits for a reopen.
+                assert!(matches!(
+                    issuer.top_up(&caller(), &signed, &presentation, NOW + 1),
+                    Err(IssueError::Store(StoreError::Unsettled))
+                ));
+                drop(issuer);
+                env.issuer()
+            }
+            (true, true) => {
+                // The landed record is answered from without a save.
+                let update = issuer
+                    .top_up(&caller(), &signed, &presentation, NOW + 1)
+                    .unwrap();
+                assert_eq!(
+                    hex::encode(update.to_bytes()),
+                    record.as_ref().unwrap().update,
+                    "{fault:?}"
+                );
+                drop(issuer);
+                env.issuer()
+            }
+            _ => issuer,
+        };
         let update = issuer
             .top_up(&caller(), &signed, &presentation, NOW + 1)
             .unwrap();
         if let Some(stored) = &record {
-            assert_eq!(hex::encode(update.to_bytes()), stored.update);
+            assert_eq!(hex::encode(update.to_bytes()), stored.update, "{fault:?}");
         }
         assert_eq!(
             client
                 .finish(&[purchase; 16], &update, &env.config)
                 .unwrap()
                 .balance(),
-            CREDITS
+            CREDITS,
+            "{fault:?}"
         );
     }
 }
@@ -776,6 +804,18 @@ fn client_save_faults_hand_out_nothing_unsaved() {
         ClientStage::Issued
     );
     let presentation = client.present(&[32; 16], &challenge, &env.config).unwrap();
+
+    // restart: nothing saved, so no new request leaves; the purchase stays presenting with no
+    // retired attempt.
+    assert!(matches!(
+        client.restart_with(&[32; 16], &env.config, Some(SaveFault::BeforeRename)),
+        Err(ClientError::Store(StoreError::NotSaved { .. }))
+    ));
+    let record = client.record(&[32; 16]).unwrap().unwrap();
+    assert_eq!(
+        (record.stage, record.retired.len()),
+        (ClientStage::Presenting, 0)
+    );
     let update = issuer
         .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
@@ -817,19 +857,35 @@ fn presentations_for_another_purchase_amount_or_a_tampered_one_never_top_up() {
         issuer.top_up(&caller(), &signed, &for_42, NOW),
         Err(IssueError::Moderator(_))
     ));
-    // Presented against a challenge for other credits (same binding).
+    // Presented against a challenge for other credits under this purchase's own binding, so
+    // only the amount differs.
+    let offer = mapping::check_invoice(&signed, &client_expected(), &env.config).unwrap();
+    let same_binding = moderator_from(&MODERATOR_SECRET)
+        .challenge(0, CREDITS + 1, &mapping::top_up_binding(&offer), NOW)
+        .unwrap();
+    let for_more = env
+        .loose_credential(&issuer, 40)
+        .present(&same_binding)
+        .unwrap()
+        .presentation()
+        .clone();
+    assert!(matches!(
+        issuer.top_up(&caller(), &signed, &for_more, NOW),
+        Err(IssueError::Moderator(_))
+    ));
+    // Presented against the challenge of another invoice for this purchase id (other credits).
     let mut more = invoice(40, CREDITS + 1, &env.config);
     more.offer_id = "credits-41".into();
     let more_challenge = issuer.challenge(&caller(), &sign(&more), NOW).unwrap();
     assert_eq!(more_challenge.max_top_up(), CREDITS + 1);
-    let for_more = env
+    let for_other_invoice = env
         .loose_credential(&issuer, 40)
         .present(&more_challenge)
         .unwrap()
         .presentation()
         .clone();
     assert!(matches!(
-        issuer.top_up(&caller(), &signed, &for_more, NOW),
+        issuer.top_up(&caller(), &signed, &for_other_invoice, NOW),
         Err(IssueError::Moderator(_))
     ));
     // A tampered presentation.
@@ -1866,4 +1922,38 @@ fn a_topped_up_credential_presented_for_a_second_purchase_holds_both_amounts() {
         issuer.top_up(&caller(), &env.signed(93), &presentation, NOW),
         Err(IssueError::PresentationMismatch)
     ));
+}
+
+/// guac accepts a presentation in its challenge's window and the next one: a challenge made in
+/// the last second of a window verifies 2 s later (next window) and one made at a window's
+/// start verifies 59 s later (still the next window).
+#[test]
+fn a_presentation_is_accepted_in_the_window_after_its_challenge() {
+    let env = Env::new("next-window");
+    env.confirm(95);
+    env.confirm(96);
+    let issuer = env.issuer();
+    let client = env.client();
+    let p95 = env.presented(&issuer, &client, 95, NOW + 29);
+    let update = issuer
+        .top_up(&caller(), &env.signed(95), &p95, NOW + 31)
+        .unwrap();
+    assert_eq!(
+        client
+            .finish(&[95; 16], &update, &env.config)
+            .unwrap()
+            .balance(),
+        CREDITS
+    );
+    let p96 = env.presented(&issuer, &client, 96, NOW);
+    let update = issuer
+        .top_up(&caller(), &env.signed(96), &p96, NOW + 59)
+        .unwrap();
+    assert_eq!(
+        client
+            .finish(&[96; 16], &update, &env.config)
+            .unwrap()
+            .balance(),
+        CREDITS
+    );
 }

@@ -1,11 +1,12 @@
 //! **Prototype: mock payment + real post-quantum credits.**
 //!
-//! A purchase that a *mock* payment source confirms authorises one top-up of a zero-balance
-//! guac post-quantum (VOLE-ACT) credential by a real [`guac::Moderator`]. The Moderator issues
-//! every credential with balance 0; the client presents it against a challenge that asks for
-//! a top-up of exactly the invoiced credits and is bound to the invoice, and the provider
-//! answers with the top-up. The provider binds each purchase to the first valid presentation
-//! and releases answers only for that presentation. That one purchase yields one top-up holds
+//! A purchase that a *mock* payment source confirms authorises one top-up, by the invoiced
+//! credits, of a guac post-quantum (VOLE-ACT) credential by a real [`guac::Moderator`]. The
+//! Moderator issues every credential with balance 0; the client presents such a credential
+//! against a challenge that asks for a top-up of exactly the invoiced credits and is bound to
+//! the invoice, and the provider answers with the top-up. The provider cannot see the
+//! presented balance. It binds each purchase to the presentation whose top-up record is saved
+//! first and releases answers only for that presentation. That one purchase yields one top-up holds
 //! only under the assumptions the README lists; the tests are not evidence of general
 //! security or crash safety.
 //!

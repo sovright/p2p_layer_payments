@@ -1,13 +1,13 @@
-//! The provider side: a mock-confirmed payment authorises one top-up of a zero-balance
-//! credential.
+//! The provider side: a mock-confirmed payment authorises one top-up of a credential by the
+//! invoiced credits.
 //!
 //! The Moderator issues every credential with balance 0 (its configured `initial_balance`);
 //! the credits arrive as one top-up. Per purchase:
 //!
 //! 1. **Issue** ([`CreditIssuer::issue`]): the invoice must verify, name this Moderator
 //!    ([`crate::mapping`]) and name the caller's NodeId as its client ([`CallerContext`]); the
-//!    payment source must report [`PaymentStatus::Confirmed`] for the invoiced amount; the
-//!    purchase must not be topped up yet. The answer is a zero-balance credential. Nothing is
+//!    purchase must not be topped up yet; the payment source must report
+//!    [`PaymentStatus::Confirmed`] for the invoiced amount. The answer is a zero-balance credential. Nothing is
 //!    recorded: a zero-balance credential carries no value, so issuing another one for the
 //!    same purchase gives nothing away.
 //! 2. **Challenge** ([`CreditIssuer::challenge`]): spend 0, `max_top_up` = the invoiced
@@ -35,8 +35,11 @@
 //! The payment source is asked only while the purchase has no record; after that the record
 //! is the authorisation. What a reorg should do to a recorded purchase is not decided here.
 //!
-//! Every record is synced ([`RecordDir::ensure_durable`]) before it is acted on, so a record
-//! left by a save that ended in [`StoreError::NotDurable`] is made durable first.
+//! Every record is synced ([`RecordDir::ensure_durable`]) before an answer is released from it
+//! or a top-up goes on from it, so a record left by a save that ended in
+//! [`StoreError::NotDurable`] is made durable first. Refusals (`AlreadyToppedUp`,
+//! `NullifierUsed`, a record that does not match) may read a record without syncing it; they
+//! release nothing.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -66,9 +69,9 @@ const ROLE: &str = "provider";
 const PRESENTATION_DOMAIN: &[u8] = b"paid-services-mole/v2/presentation";
 const NULLIFIER_PREFIX: &str = "nullifier-";
 
-/// The result retention guac requires of a Moderator configuration (it refuses 0). This crate
-/// keeps its own records and does not use guac's retained results, so the value only has to
-/// stay the same for a key: it is part of the configuration every party derives.
+/// The result retention guac requires of a Moderator configuration (it refuses 0). In guac it
+/// only sets the expiry of verified-presentation results, which this crate does not use; it is
+/// not part of the key id or the credential context.
 pub const RESULT_RETENTION_SECONDS: u64 = 3_600;
 
 /// The durable record of one purchase's top-up. Written once, when the answer is made.
@@ -186,9 +189,10 @@ pub enum IssueError {
         /// Hex key id of the Moderator now.
         current: String,
     },
-    /// guac refused the request or presentation. On a top-up with no record, nothing was
-    /// recorded: a presentation refused here (for example one past its window) does not take
-    /// the purchase.
+    /// guac refused the request or presentation, or failed to make the top-up. A presentation
+    /// refused at verification (for example one past its window) records nothing and does not
+    /// take the purchase. A top-up that fails after the nullifier claim leaves that claim, for
+    /// this purchase; a retry goes on from it.
     #[error("Moderator: {0}")]
     Moderator(guac::Error),
     /// The store failed; see [`StoreError`] for which side of the commit point.

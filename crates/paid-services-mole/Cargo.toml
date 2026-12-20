@@ -1,6 +1,6 @@
 [package]
 name = "paid-services-mole"
-description = "Prototype: a mock-confirmed invoice payment authorises one top-up of a zero-balance guac post-quantum (VOLE-ACT) credential, with durable records on both sides. Mock payment only."
+description = "Prototype: a mock-confirmed invoice payment authorises one top-up of a guac post-quantum (VOLE-ACT) credential by the invoiced credits, with durable records on both sides. Mock payment only."
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sovright/p2p_layer_payments"

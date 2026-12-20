@@ -1,9 +1,9 @@
 # paid-services-mole (experimental prototype)
 
 > **MOCK PAYMENT + REAL PQ CREDITS. CONTROLLED LOCAL EXPERIMENT ONLY.**
-> - A purchase that a *mock* payment source confirms authorises one top-up of a zero-balance
->   credential by a real guac post-quantum (VOLE-ACT) Moderator, and the real guac client
->   finishes the credential.
+> - A purchase that a *mock* payment source confirms authorises one top-up, by the invoiced
+>   credits, of a credential by a real guac post-quantum (VOLE-ACT) Moderator, and the real
+>   guac client finishes the credential.
 > - Nothing observes a chain, opens a wallet or moves ZEC.
 > - The provider trusts the caller's stated NodeId. Nothing authenticates it.
 
@@ -39,7 +39,7 @@ zero-spend top-up, so one Moderator serves invoices of any size.
    - terms `Quota { units: credits }`;
    - `service_params` = version byte ‖ Moderator `key_id` ‖ SHA-256(endpoint, context);
    - `client_node_id` = the buyer.
-2. **Zero-balance credential.** The client checks the invoice against the configuration and its own NodeId, builds an issuance request and **saves it with guac's pending issuance state** before handing it out (`CreditClient::begin`). The provider (`CreditIssuer::issue`) refuses a caller the invoice does not name, checks the payment, refuses a purchase already topped up (`AlreadyToppedUp`) and answers. It records nothing: a zero-balance credential is worth nothing. The client finishes it, checks that its balance is 0 and stores it (`finish_issuance`).
+2. **Zero-balance credential.** The client checks the invoice against the configuration and its own NodeId, builds an issuance request and **saves it with guac's pending issuance state** before handing it out (`CreditClient::begin`). The provider (`CreditIssuer::issue`) refuses a caller the invoice does not name, refuses a purchase already topped up (`AlreadyToppedUp`), checks the payment and answers. It records nothing: a zero-balance credential is worth nothing. The client finishes it, checks that its balance is 0 and stores it (`finish_issuance`).
 3. **Challenge.** `CreditIssuer::challenge` returns a guac challenge for spend 0 and top-up = the invoiced credits, bound to `domain ‖ invoice digest` (`mapping::top_up_binding`). guac accepts the presentation in the challenge's 30-second window and the next one, so the client has between 30 and 60 seconds.
 4. **Top-up.** The client checks the challenge (spend 0, top-up = its credits), presents the zero-balance credential and **saves the pending presentation** before handing the presentation out (`CreditClient::present`). The provider (`CreditIssuer::top_up`):
    - refuses a caller the invoice does not name;
@@ -101,7 +101,7 @@ Records are written as temp file → fsync → rename → directory fsync, as th
 |---|---|---|
 | `NotSaved` | stopped before the rename | record unchanged; nothing released; retry is safe |
 | `RenameFailed` | the rename errored; outcome **unknown** | nothing undone; the store refuses every save (`Unsettled`) until reopened and the file read back |
-| `NotDurable` | renamed, directory sync failed | the file holds the new record; nothing released; every record is synced again before it is acted on |
+| `NotDurable` | renamed, directory sync failed | the file holds the new record; nothing released; every record is synced again before an answer is released from it (refusals may read it unsynced; they release nothing) |
 
 Other rules:
 - **A missing store is an error.** `open` refuses a directory without its lock file or marker and never starts an empty store. Opening creates nothing, not even the lock file (only `create_store` makes it), so a directory that is not a store is left as it was. A records directory that goes away is reported, not read as "no record".
@@ -111,15 +111,16 @@ Other rules:
 
 ## What the tests show, and under which assumptions
 
-The 31 tests show this: **with the provider records intact, one purchase got at most one released top-up, for one presentation, of exactly the invoiced credits.** That held for:
+The 32 tests show this: **with the provider records intact, one purchase got at most one released top-up, for one presentation, of exactly the invoiced credits.** That held for:
 - unpaid, pending, underpaid and overpaid purchases;
 - repeats of the same presentation (also after its window), other presentations and concurrent presentations;
-- presentations for another purchase, other credits, or tampered;
+- presentations for another purchase, for other credits under the same invoice binding, for another invoice, or tampered;
 - one credential presented for two purchases;
 - a presentation that arrives after its window, then a client restart; and a retired presentation that the provider had taken;
 - the wrong caller;
-- the four injected save faults at the nullifier claim, two at the purchase record, and the two simulated crash points;
-- client save faults at each step, and client and provider restarts.
+- the four injected save faults at the nullifier claim, the four at the purchase record, and the two simulated crash points;
+- a client save fault before the rename at `begin`, `finish_issuance`, `present`, `restart` and `finish`, and client and provider restarts;
+- acceptance in the window after the challenge's.
 
 Others cover narrower points: the client hands out a stored credential only once its record is synced; opening a store writes nothing; the Moderator key file is published whole or not at all and never over another; `finish` on a complete purchase ignores the answer it is given; a Moderator with a non-zero balance and a version 1 store are refused; a credential topped up for one purchase and presented for a second holds both amounts.
 
@@ -183,8 +184,9 @@ cargo +1.97 check --locked --all-targets        # MSRV, needs the 1.97 toolchain
 
 - No security review. guac and vole-mole are unaudited.
 - **Payment and deadlines.** Payment is checked only until the purchase is recorded; what a reorg does to a recorded purchase is not decided. The invoice deadline is not checked (no chain).
-- **Zero-balance issuance.** A paid invoice lets its named caller get any number of zero-balance credentials until the purchase is topped up. Each costs the provider one issuance (about 10 ms measured on the dev server); there is no rate limit.
+- **Zero-balance issuance.** A paid invoice lets its named caller get any number of zero-balance credentials until the purchase is topped up. Each costs the provider one issuance (9.9 ms mean, release build, n=20, measured on the dev server); there is no rate limit.
 - **Window.** The client has between 30 and 60 seconds (guac's challenge window and the next) to present. A late presentation needs a new issuance (`restart`).
 - **Key change.** A Moderator key change leaves recorded purchases failing with an explicit error. There is no migration.
+- **Spending.** Nullifier claims live only in this crate's store. A spend path under the same Moderator key added later must use the same nullifier set, or one credential could be both spent and topped up.
 - **Scale.** All top-ups in a process are serialised. There is no shared store across nodes and no retention; nullifier claims are kept for ever.
 - **Format.** Record format 2 replaces format 1 (the older guac); version 1 stores are refused, not migrated. The compatibility policy is not decided.
