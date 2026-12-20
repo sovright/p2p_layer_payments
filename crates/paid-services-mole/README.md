@@ -89,7 +89,8 @@ Issuance and challenges record nothing. A top-up writes two kinds of JSON file:
 
 - The payment source is asked while the purchase has no record. After that, the record is the authorisation.
 - A presentation that guac refuses (another purchase's binding, other credits, outside its window, tampered) claims nothing and records nothing.
-- One zero-balance credential has one nullifier, so it is topped up for at most one purchase.
+- A presented credential's nullifier is claimed once, so one credential is topped up for at most one purchase. A top-up gives a new credential with a new nullifier.
+- **The provider cannot see the presented balance.** The client presents its zero-balance credential, but any valid credential of this Moderator verifies under the spend-0 challenge: a credential topped up for one purchase can be presented for a second paid purchase and then holds both amounts. Each paid purchase still adds exactly its invoiced credits, once.
 - A purchase with a nullifier claim but no record was never answered, so answering it again does not rely on the top-up being deterministic.
 
 ## Commit point and errors
@@ -110,7 +111,7 @@ Other rules:
 
 ## What the tests show, and under which assumptions
 
-The 30 tests show this: **with the provider records intact, one purchase got at most one released top-up, for one presentation, of exactly the invoiced credits.** That held for:
+The 31 tests show this: **with the provider records intact, one purchase got at most one released top-up, for one presentation, of exactly the invoiced credits.** That held for:
 - unpaid, pending, underpaid and overpaid purchases;
 - repeats of the same presentation (also after its window), other presentations and concurrent presentations;
 - presentations for another purchase, other credits, or tampered;
@@ -120,7 +121,7 @@ The 30 tests show this: **with the provider records intact, one purchase got at 
 - the four injected save faults at the nullifier claim, two at the purchase record, and the two simulated crash points;
 - client save faults at each step, and client and provider restarts.
 
-Others cover narrower points: the client hands out a stored credential only once its record is synced; opening a store writes nothing; the Moderator key file is published whole or not at all and never over another; `finish` on a complete purchase ignores the answer it is given; a Moderator with a non-zero balance and a version 1 store are refused.
+Others cover narrower points: the client hands out a stored credential only once its record is synced; opening a store writes nothing; the Moderator key file is published whole or not at all and never over another; `finish` on a complete purchase ignores the answer it is given; a Moderator with a non-zero balance and a version 1 store are refused; a credential topped up for one purchase and presented for a second holds both amounts.
 
 That holds only under these assumptions:
 - **Caller.** The `CallerContext` is trustworthy (see above).

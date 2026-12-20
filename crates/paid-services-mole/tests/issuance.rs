@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use ed25519_zebra::SigningKey;
-use guac::protocol::CredentialPresentation;
+use guac::protocol::{CredentialNullifier, CredentialPresentation};
 use guac::url::Url;
 use guac::vole_mole::act::ISSUE_KEY_BYTES;
 use guac::{Credential, EndorsementPolicy, Moderator, ModeratorConfig};
@@ -206,6 +206,10 @@ fn record_name(purchase: u8) -> String {
     hex::encode([purchase; 16])
 }
 
+fn nullifier_of(hex_nullifier: &str) -> CredentialNullifier {
+    hex::decode(hex_nullifier).unwrap().try_into().unwrap()
+}
+
 #[test]
 fn a_confirmed_purchase_tops_up_a_credential_with_the_invoiced_credits() {
     let env = Env::new("happy");
@@ -245,7 +249,10 @@ fn a_confirmed_purchase_tops_up_a_credential_with_the_invoiced_credits() {
         hex::encode(presentation_digest(&presentation))
     );
     assert_eq!(record.update, hex::encode(update.to_bytes()));
-    let claim = issuer.nullifier_record(&record.nullifier).unwrap().unwrap();
+    let claim = issuer
+        .nullifier_record(&nullifier_of(&record.nullifier))
+        .unwrap()
+        .unwrap();
     assert_eq!(claim.purchase_id, record_name(1));
     assert_eq!(
         client.record(&[1; 16]).unwrap().unwrap().stage,
@@ -472,7 +479,7 @@ fn crash_after_the_nullifier_claim_before_the_record() {
     assert_eq!(record.update, hex::encode(update.to_bytes()));
     assert_eq!(
         issuer
-            .nullifier_record(&record.nullifier)
+            .nullifier_record(&nullifier_of(&record.nullifier))
             .unwrap()
             .unwrap()
             .purchase_id,
@@ -1824,5 +1831,39 @@ fn a_version_1_store_is_refused() {
     assert!(matches!(
         CreditClient::open(&env.client_dir, client_expected()),
         Err(ClientError::Record { .. })
+    ));
+}
+
+/// Documented behaviour: the provider cannot see a presented balance. A credential topped up
+/// for one purchase, presented for a second paid purchase, holds both amounts; each purchase
+/// added its invoiced credits once.
+#[test]
+fn a_topped_up_credential_presented_for_a_second_purchase_holds_both_amounts() {
+    let env = Env::new("second-purchase");
+    env.confirm(93);
+    env.confirm(94);
+    let issuer = env.issuer();
+    let client = env.client();
+    let p93 = env.presented(&issuer, &client, 93, NOW);
+    let update = issuer
+        .top_up(&caller(), &env.signed(93), &p93, NOW)
+        .unwrap();
+    let credential = client.finish(&[93; 16], &update, &env.config).unwrap();
+    assert_eq!(credential.balance(), CREDITS);
+
+    let challenge = issuer.challenge(&caller(), &env.signed(94), NOW).unwrap();
+    let pending = credential.present(&challenge).unwrap();
+    let presentation = pending.presentation().clone();
+    let update = issuer
+        .top_up(&caller(), &env.signed(94), &presentation, NOW)
+        .unwrap();
+    match pending.finalize(&update).unwrap() {
+        guac::CredentialOutcome::Replaced(c) => assert_eq!(c.balance(), 2 * CREDITS),
+        guac::CredentialOutcome::Consumed => panic!("consumed"),
+    }
+    // Purchase 93 is not topped up again by it.
+    assert!(matches!(
+        issuer.top_up(&caller(), &env.signed(93), &presentation, NOW),
+        Err(IssueError::PresentationMismatch)
     ));
 }

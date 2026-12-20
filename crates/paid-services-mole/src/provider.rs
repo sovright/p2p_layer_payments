@@ -14,7 +14,10 @@
 //!    credits, binding = [`mapping::top_up_binding`]. guac makes the binding part of an
 //!    authenticated spend context that changes every 30 seconds; a presentation is accepted
 //!    in the window it was made for and the next one.
-//! 3. **Top up** ([`CreditIssuer::top_up`]): with no record yet, the payment is checked again
+//! 3. **Top up** ([`CreditIssuer::top_up`]): the client presents its zero-balance credential.
+//!    The provider cannot see the balance: any valid credential of this Moderator verifies
+//!    under the spend-0 challenge and gets the invoiced credits added. With no record yet, the
+//!    payment is checked again
 //!    and the presentation is verified against that challenge, so a presentation made for
 //!    another purchase, amount or Moderator never takes the purchase. Its nullifier must not
 //!    be recorded for another purchase. The nullifier marker is saved, then the answer is
@@ -42,8 +45,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use guac::protocol::{
-    CredentialChallenge, CredentialPresentation, CredentialRequest, CredentialResponse,
-    CredentialUpdate,
+    CredentialChallenge, CredentialNullifier, CredentialPresentation, CredentialRequest,
+    CredentialResponse, CredentialUpdate,
 };
 use guac::url::Url;
 use guac::vole_mole::act::ISSUE_KEY_BYTES;
@@ -273,8 +276,7 @@ pub enum KeyFault {
 static KEY_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Makes a new Moderator key (balance-0 issuance, no endorsements required) and publishes its
-/// secret at `path`,
-/// which must not exist. Mode 0600 on Unix.
+/// secret at `path`, which must not exist. Mode 0600 on Unix.
 ///
 /// The key is written in full to a new temporary file next to `path` and synced, then hard
 /// linked to `path`. **The link is the commit point**: it is atomic and fails if `path`
@@ -580,12 +582,12 @@ impl<P: PaymentSource> CreditIssuer<P> {
         Ok(self.store.load(&hex::encode(purchase_id))?)
     }
 
-    /// The nullifier claim for a hex nullifier, if any.
+    /// The claim of `nullifier`, if any.
     pub fn nullifier_record(
         &self,
-        nullifier_hex: &str,
+        nullifier: &CredentialNullifier,
     ) -> Result<Option<NullifierRecord>, IssueError> {
-        Ok(self.store.load(&nullifier_name(nullifier_hex))?)
+        Ok(self.store.load(&nullifier_name(&hex::encode(nullifier)))?)
     }
 
     /// Step 1: answers `request` with a zero-balance credential for the paid purchase that
@@ -632,7 +634,11 @@ impl<P: PaymentSource> CreditIssuer<P> {
             .map_err(IssueError::Moderator)
     }
 
-    /// Step 3: tops up the presented zero-balance credential by the invoiced credits.
+    /// Step 3: tops up the presented credential by the invoiced credits.
+    ///
+    /// The provider cannot see a presented credential's balance. The client presents the
+    /// zero-balance credential of step 1, but any valid credential of this Moderator verifies
+    /// under a spend-0 challenge, and then gets the invoiced credits added to what it holds.
     pub fn top_up(
         &self,
         caller: &CallerContext,
