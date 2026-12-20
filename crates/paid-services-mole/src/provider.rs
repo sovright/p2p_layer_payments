@@ -1,27 +1,36 @@
-//! The provider side: a mock-confirmed payment authorises one credential issuance.
+//! The provider side: a mock-confirmed payment authorises one top-up of a zero-balance
+//! credential.
 //!
-//! Per purchase, a durable [`IssuanceRecord`] moves `bound(request) → issued(response)`:
+//! The Moderator issues every credential with balance 0 (its configured `initial_balance`);
+//! the credits arrive as one top-up. Per purchase:
 //!
-//! 1. The invoice must verify, name this Moderator ([`crate::mapping`]) and name the caller's
-//!    NodeId as its client ([`CallerContext`]). A caller the invoice does not name is refused
-//!    before any record is read or written, also for a purchase already issued.
-//! 2. With no record yet, the payment source must report [`PaymentStatus::Confirmed`] for the
-//!    invoiced amount. The request is then verified by
-//!    [`PqModerator::prepare_issuance`] (so a malformed or invalid request never binds the
-//!    purchase), and the record is saved as `bound` to that request's digest.
-//! 3. The answer is saved as `issued`, and only then released.
+//! 1. **Issue** ([`CreditIssuer::issue`]): the invoice must verify, name this Moderator
+//!    ([`crate::mapping`]) and name the caller's NodeId as its client ([`CallerContext`]); the
+//!    payment source must report [`PaymentStatus::Confirmed`] for the invoiced amount; the
+//!    purchase must not be topped up yet. The answer is a zero-balance credential. Nothing is
+//!    recorded: a zero-balance credential carries no value, so issuing another one for the
+//!    same purchase gives nothing away.
+//! 2. **Challenge** ([`CreditIssuer::challenge`]): spend 0, `max_top_up` = the invoiced
+//!    credits, binding = [`mapping::top_up_binding`]. guac makes the binding part of an
+//!    authenticated spend context that changes every 30 seconds; a presentation is accepted
+//!    in the window it was made for and the next one.
+//! 3. **Top up** ([`CreditIssuer::top_up`]): with no record yet, the payment is checked again
+//!    and the presentation is verified against that challenge, so a presentation made for
+//!    another purchase, amount or Moderator never takes the purchase. Its nullifier must not
+//!    be recorded for another purchase. The nullifier marker is saved, then the answer is
+//!    saved in the purchase's [`TopUpRecord`], and only then released.
 //!
-//! On a later call for the same purchase:
-//! - the same request on an `issued` record gets the stored answer, byte for byte;
-//! - the same request on a `bound` record (the answer was never released) is verified and
-//!   answered again, then stored as `issued`. No answer was released before, so this does not
-//!   depend on the VOLE-ACT answer being deterministic;
-//! - any other request, or another signed invoice for the purchase, is refused;
+//! On a later top-up call for the same purchase:
+//! - the same presentation gets the stored answer, byte for byte;
+//! - any other presentation, or another signed invoice for the purchase, is refused;
 //! - a record made under another Moderator key is refused ([`IssueError::ModeratorKeyChanged`]).
-//!   No answer is made under the new key in its place.
 //!
-//! The payment source is asked only before the purchase is bound; after that the record is
-//! the authorisation. What a reorg should do to a bound purchase is not decided here.
+//! A presentation that reaches the provider after its window is refused by guac **before**
+//! anything is recorded. The client then holds a spent zero-balance credential and starts
+//! again from step 1 ([`crate::client::CreditClient::restart`]); no credits are lost.
+//!
+//! The payment source is asked only while the purchase has no record; after that the record
+//! is the authorisation. What a reorg should do to a recorded purchase is not decided here.
 //!
 //! Every record is synced ([`RecordDir::ensure_durable`]) before it is acted on, so a record
 //! left by a save that ended in [`StoreError::NotDurable`] is made durable first.
@@ -32,12 +41,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use guac::pq::{
-    PqCredentialRequest, PqEndorsementPolicy, PqModerator, PqModeratorChallenge, PqModeratorConfig,
+use guac::protocol::{
+    CredentialChallenge, CredentialPresentation, CredentialRequest, CredentialResponse,
+    CredentialUpdate,
 };
-use guac::protocol::CredentialResponse;
 use guac::url::Url;
-use guac::vole_in_rust::uov::SECRET_KEY_BYTES;
+use guac::vole_mole::act::ISSUE_KEY_BYTES;
+use guac::{EndorsementPolicy, Moderator, ModeratorConfig};
 use paid_services_types::codec::Network;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -46,42 +56,50 @@ use crate::mapping::{self, CreditOffer, Expected, MappingError};
 use crate::payment::{PaymentSource, PaymentStatus};
 use crate::store::{RecordDir, SaveFault, StoreError};
 
-/// Format number of provider records and of the provider store marker.
-pub const FORMAT: u32 = 1;
+/// Format number of provider records and of the provider store marker. Version 2: top-up
+/// records on upstream guac (version 1 held issuance records on the older guac).
+pub const FORMAT: u32 = 2;
 const ROLE: &str = "provider";
-const REQUEST_DOMAIN: &[u8] = b"paid-services-mole/v1/credential-request";
+const PRESENTATION_DOMAIN: &[u8] = b"paid-services-mole/v2/presentation";
+const NULLIFIER_PREFIX: &str = "nullifier-";
 
-/// Where an issuance stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    /// The purchase is bound to one request; no answer has been released.
-    Bound,
-    /// The answer is stored and may be released.
-    Issued,
-}
+/// The result retention guac requires of a Moderator configuration (it refuses 0). This crate
+/// keeps its own records and does not use guac's retained results, so the value only has to
+/// stay the same for a key: it is part of the configuration every party derives.
+pub const RESULT_RETENTION_SECONDS: u64 = 3_600;
 
-/// The durable record of one purchase's issuance.
+/// The durable record of one purchase's top-up. Written once, when the answer is made.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IssuanceRecord {
+pub struct TopUpRecord {
     /// [`FORMAT`].
     pub format: u32,
     /// Hex purchase id.
     pub purchase_id: String,
     /// Hex SHA-256 of the signed invoice.
     pub invoice_digest: String,
-    /// Credits issued for the purchase.
+    /// Credits topped up for the purchase.
     pub credits: u64,
-    /// Hex `key_id` of the Moderator that bound the purchase.
+    /// Hex `key_id` of the Moderator that made the answer.
     pub moderator_key_id: String,
-    /// Hex [`request_digest`] of the bound request.
-    pub request_digest: String,
-    /// Where it stands.
-    pub stage: Stage,
-    /// Hex answer bytes; set when `stage` is `issued`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response: Option<String>,
+    /// Hex [`presentation_digest`] of the presentation the answer is for.
+    pub presentation_digest: String,
+    /// Hex nullifier of the presented zero-balance credential.
+    pub nullifier: String,
+    /// Hex answer bytes (a guac credential update).
+    pub update: String,
+}
+
+/// The durable claim of one presented nullifier by one purchase.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NullifierRecord {
+    /// [`FORMAT`].
+    pub format: u32,
+    /// Hex nullifier.
+    pub nullifier: String,
+    /// Hex purchase id that presented it.
+    pub purchase_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,36 +110,34 @@ struct Marker {
     moderator_key_id: String,
 }
 
-/// SHA-256 over a domain and the request's endorsement type, redemption and issuance bytes.
-pub fn request_digest(request: &PqCredentialRequest) -> [u8; 32] {
+/// SHA-256 over a domain and the presentation bytes, length-prefixed.
+pub fn presentation_digest(presentation: &CredentialPresentation) -> [u8; 32] {
+    let bytes = presentation.to_bytes();
     let mut h = Sha256::new();
-    h.update(REQUEST_DOMAIN);
-    h.update(request.endorsement_type().to_be_bytes());
-    for part in [request.redemption(), request.issuance()] {
-        h.update((part.len() as u64).to_be_bytes());
-        h.update(part);
-    }
+    h.update(PRESENTATION_DOMAIN);
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(&bytes);
     h.finalize().into()
 }
 
-/// A simulated crash point. [`CreditIssuer::handle_with`] returns
+/// A simulated crash point. [`CreditIssuer::top_up_with`] returns
 /// [`IssueError::SimulatedCrash`] there; the test then drops the issuer and opens the store
 /// again, as a restarted process would. It does not kill a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrashPoint {
-    /// After `bound` was saved, before `issued` was saved.
-    AfterBind,
-    /// After `issued` was saved, before the answer was returned (a lost answer).
-    AfterIssued,
+    /// After the nullifier marker was saved, before the top-up record was saved.
+    AfterNullifier,
+    /// After the top-up record was saved, before the answer was returned (a lost answer).
+    AfterRecord,
 }
 
-/// Faults for [`CreditIssuer::handle_with`]. A test hook.
+/// Faults for [`CreditIssuer::top_up_with`]. A test hook.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fault {
-    /// Fault in the save of the `bound` record.
-    pub bind_save: Option<SaveFault>,
-    /// Fault in the save of the `issued` record.
-    pub issued_save: Option<SaveFault>,
+    /// Fault in the save of the nullifier marker.
+    pub nullifier_save: Option<SaveFault>,
+    /// Fault in the save of the top-up record.
+    pub record_save: Option<SaveFault>,
     /// Simulated crash.
     pub crash: Option<CrashPoint>,
 }
@@ -129,7 +145,7 @@ pub struct Fault {
 /// Why the provider did not answer.
 #[derive(Debug, thiserror::Error)]
 pub enum IssueError {
-    /// The invoice does not authorise a credential from this Moderator.
+    /// The invoice does not authorise credits from this Moderator.
     #[error(transparent)]
     Invoice(#[from] MappingError),
     /// The invoice names another client than the caller's NodeId.
@@ -146,25 +162,30 @@ pub enum IssueError {
         /// Invoiced.
         invoiced: u64,
     },
-    /// The purchase is bound to another request.
-    #[error("this purchase is bound to another credential request")]
-    RequestMismatch,
+    /// The purchase is already topped up; no new zero-balance credential is issued for it.
+    #[error("this purchase is already topped up")]
+    AlreadyToppedUp,
+    /// The purchase is topped up for another presentation.
+    #[error("this purchase is topped up for another presentation")]
+    PresentationMismatch,
+    /// The presented credential's nullifier is recorded for another purchase.
+    #[error("this credential was already presented for another purchase")]
+    NullifierUsed,
     /// The purchase's record was made for another signed invoice.
     #[error("this purchase's record was made for another signed invoice")]
     InvoiceMismatch,
-    /// The store or record was made under another Moderator key. Nothing is issued under the
+    /// The store or record was made under another Moderator key. Nothing is answered under the
     /// current key in its place.
-    #[error("made under Moderator key {recorded}, but the Moderator now has key {current}; not issuing under the new key")]
+    #[error("made under Moderator key {recorded}, but the Moderator now has key {current}; not answering under the new key")]
     ModeratorKeyChanged {
         /// Hex key id in the store or record.
         recorded: String,
         /// Hex key id of the Moderator now.
         current: String,
     },
-    /// The request carries an endorsement type other than "none".
-    #[error("the request is not an issuance without endorsement")]
-    EndorsementType,
-    /// guac refused the request.
+    /// guac refused the request or presentation. On a top-up with no record, nothing was
+    /// recorded: a presentation refused here (for example one past its window) does not take
+    /// the purchase.
     #[error("Moderator: {0}")]
     Moderator(guac::Error),
     /// The store failed; see [`StoreError`] for which side of the commit point.
@@ -223,9 +244,9 @@ pub enum KeyFileError {
         /// What failed.
         reason: String,
     },
-    /// The file is not a 32-byte key (for example one cut short by an earlier version, or
-    /// written by something else).
-    #[error("Moderator key file {}: not a {SECRET_KEY_BYTES}-byte key", .0.display())]
+    /// The file is not an [`ISSUE_KEY_BYTES`]-byte key (for example one cut short by an
+    /// earlier version, or written by something else).
+    #[error("Moderator key file {}: not a {ISSUE_KEY_BYTES}-byte key", .0.display())]
     Malformed(PathBuf),
     /// Group or other users can access the key file (Unix).
     #[error("Moderator key file {}: mode {:o} lets group or other users in; expected 0600", .0.display(), .1)]
@@ -251,7 +272,8 @@ pub enum KeyFault {
 
 static KEY_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Makes a new Moderator key (no endorsements required) and publishes its secret at `path`,
+/// Makes a new Moderator key (balance-0 issuance, no endorsements required) and publishes its
+/// secret at `path`,
 /// which must not exist. Mode 0600 on Unix.
 ///
 /// The key is written in full to a new temporary file next to `path` and synced, then hard
@@ -269,7 +291,7 @@ pub fn create_moderator_key(
     path: &Path,
     endpoint: Url,
     context: Vec<u8>,
-) -> Result<PqModerator, KeyFileError> {
+) -> Result<Moderator, KeyFileError> {
     create_moderator_key_with(path, endpoint, context, None)
 }
 
@@ -279,14 +301,20 @@ pub fn create_moderator_key_with(
     endpoint: Url,
     context: Vec<u8>,
     fault: Option<KeyFault>,
-) -> Result<PqModerator, KeyFileError> {
-    let moderator = PqModerator::generate(endpoint, context, PqEndorsementPolicy::NotRequired)
-        .map_err(KeyFileError::Moderator)?;
+) -> Result<Moderator, KeyFileError> {
+    let moderator = Moderator::generate(
+        endpoint.as_str(),
+        context,
+        0,
+        EndorsementPolicy::NotRequired,
+        RESULT_RETENTION_SECONDS,
+    )
+    .map_err(KeyFileError::Moderator)?;
     let secret = moderator.to_secret_bytes();
     let (tmp, mut file) = new_key_tmp(path)?;
     let written = match fault {
         Some(KeyFault::PartialWrite) => {
-            file.write_all(&secret[..SECRET_KEY_BYTES / 2])
+            file.write_all(&secret[..ISSUE_KEY_BYTES / 2])
                 .and_then(|()| {
                     Err(std::io::Error::other(
                         "injected failure halfway through the write",
@@ -407,7 +435,7 @@ pub fn load_moderator(
     path: &Path,
     endpoint: Url,
     context: Vec<u8>,
-) -> Result<PqModerator, KeyFileError> {
+) -> Result<Moderator, KeyFileError> {
     use std::io::Read;
     let io = |e: std::io::Error| KeyFileError::Io(path.to_path_buf(), e.to_string());
     let mut file = std::fs::File::open(path).map_err(|e| match e.kind() {
@@ -422,16 +450,31 @@ pub fn load_moderator(
     }
     let mut bytes = guac::zeroize::Zeroizing::new(Vec::new());
     file.read_to_end(&mut bytes).map_err(io)?;
-    let secret: &[u8; SECRET_KEY_BYTES] = bytes
+    let secret: &[u8; ISSUE_KEY_BYTES] = bytes
         .as_slice()
         .try_into()
         .map_err(|_| KeyFileError::Malformed(path.to_path_buf()))?;
-    PqModerator::from_secret_bytes(secret, endpoint, context, PqEndorsementPolicy::NotRequired)
-        .map_err(KeyFileError::Moderator)
+    moderator_from_secret(secret, &endpoint, context).map_err(KeyFileError::Moderator)
 }
 
-/// The peer the transport has authenticated, as the caller of [`CreditIssuer::handle`] states
-/// it.
+/// The Moderator this crate runs for a key seed: balance-0 issuance, no endorsements,
+/// [`RESULT_RETENTION_SECONDS`].
+pub fn moderator_from_secret(
+    secret: &[u8; ISSUE_KEY_BYTES],
+    endpoint: &Url,
+    context: Vec<u8>,
+) -> Result<Moderator, guac::Error> {
+    Moderator::from_secret(
+        secret,
+        endpoint.as_str(),
+        context,
+        0,
+        EndorsementPolicy::NotRequired,
+        RESULT_RETENTION_SECONDS,
+    )
+}
+
+/// The peer the transport has authenticated, as the caller of the provider states it.
 ///
 /// **This is not authentication.** Nothing here proves the NodeId: the caller vouches that its
 /// transport (in Zakura, the TLS-authenticated P2P session) established it, as the mock node's
@@ -466,9 +509,9 @@ pub struct ProviderSettings {
     pub provider_node_id: [u8; 32],
 }
 
-/// The provider: Moderator, payment source and durable issuance records.
+/// The provider: Moderator, payment source and durable top-up records.
 pub struct CreditIssuer<P> {
-    moderator: PqModerator,
+    moderator: Moderator,
     expected: Expected,
     payments: P,
     store: RecordDir,
@@ -477,7 +520,7 @@ pub struct CreditIssuer<P> {
 
 impl<P: PaymentSource> CreditIssuer<P> {
     /// Creates a provider store for `moderator`. Refuses an existing directory.
-    pub fn create_store(dir: &Path, moderator: &PqModeratorConfig) -> Result<(), IssueError> {
+    pub fn create_store(dir: &Path, moderator: &ModeratorConfig) -> Result<(), IssueError> {
         RecordDir::create(
             dir,
             &Marker {
@@ -489,21 +532,15 @@ impl<P: PaymentSource> CreditIssuer<P> {
         Ok(())
     }
 
-    /// Opens the provider store at `dir`. Refuses a store made for another Moderator key.
+    /// Opens the provider store at `dir`. Refuses a store made for another Moderator key, and
+    /// a Moderator that requires endorsements or issues a non-zero balance.
     pub fn open(
         dir: &Path,
-        moderator: PqModerator,
+        moderator: Moderator,
         settings: ProviderSettings,
         payments: P,
     ) -> Result<Self, IssueError> {
-        if !matches!(
-            moderator.configuration().endorsements(),
-            PqEndorsementPolicy::NotRequired
-        ) {
-            return Err(IssueError::Configuration(
-                "only a Moderator that requires no endorsements is supported",
-            ));
-        }
+        check_moderator(moderator.configuration())?;
         let (store, marker): (RecordDir, Marker) = RecordDir::open(dir)?;
         let marker_path = dir.join("store.json");
         if marker.format != FORMAT || marker.role != ROLE {
@@ -534,92 +571,182 @@ impl<P: PaymentSource> CreditIssuer<P> {
     }
 
     /// The Moderator's public configuration, which the client needs.
-    pub fn configuration(&self) -> &PqModeratorConfig {
+    pub fn configuration(&self) -> &ModeratorConfig {
         self.moderator.configuration()
     }
 
-    /// The redemption challenge the client builds its request against.
-    pub fn challenge(&self, now: u64) -> Result<PqModeratorChallenge, IssueError> {
-        self.moderator
-            .redemption_challenge(now)
-            .map_err(IssueError::Moderator)
-    }
-
     /// The record of `purchase_id`, if any.
-    pub fn record(&self, purchase_id: &[u8; 16]) -> Result<Option<IssuanceRecord>, IssueError> {
+    pub fn record(&self, purchase_id: &[u8; 16]) -> Result<Option<TopUpRecord>, IssueError> {
         Ok(self.store.load(&hex::encode(purchase_id))?)
     }
 
-    /// Answers `request` for the purchase `signed_invoice` names.
-    pub fn handle(
+    /// The nullifier claim for a hex nullifier, if any.
+    pub fn nullifier_record(
         &self,
-        caller: &CallerContext,
-        signed_invoice: &[u8],
-        request: &PqCredentialRequest,
-        now: u64,
-    ) -> Result<CredentialResponse, IssueError> {
-        self.handle_with(caller, signed_invoice, request, now, Fault::default())
+        nullifier_hex: &str,
+    ) -> Result<Option<NullifierRecord>, IssueError> {
+        Ok(self.store.load(&nullifier_name(nullifier_hex))?)
     }
 
-    /// [`handle`](Self::handle) with injected faults. A test hook.
-    pub fn handle_with(
+    /// Step 1: answers `request` with a zero-balance credential for the paid purchase that
+    /// `signed_invoice` names. Records nothing.
+    pub fn issue(
         &self,
         caller: &CallerContext,
         signed_invoice: &[u8],
-        request: &PqCredentialRequest,
+        request: &CredentialRequest,
+        now: u64,
+    ) -> Result<CredentialResponse, IssueError> {
+        let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+        let offer = self.check_caller_invoice(caller, signed_invoice)?;
+        if self
+            .store
+            .load::<TopUpRecord>(&hex::encode(offer.purchase_id))?
+            .is_some()
+        {
+            return Err(IssueError::AlreadyToppedUp);
+        }
+        self.check_payment(&offer)?;
+        let issuance = self
+            .moderator
+            .prepare_issuance(request, now)
+            .map_err(IssueError::Moderator)?;
+        if issuance.replay_id().is_some() {
+            return Err(IssueError::Configuration(
+                "the Moderator returned an endorsement replay id",
+            ));
+        }
+        Ok(issuance.into_response())
+    }
+
+    /// Step 2: the top-up challenge for the purchase `signed_invoice` names.
+    pub fn challenge(
+        &self,
+        caller: &CallerContext,
+        signed_invoice: &[u8],
+        now: u64,
+    ) -> Result<CredentialChallenge, IssueError> {
+        let offer = self.check_caller_invoice(caller, signed_invoice)?;
+        self.moderator
+            .challenge(0, offer.credits, &mapping::top_up_binding(&offer), now)
+            .map_err(IssueError::Moderator)
+    }
+
+    /// Step 3: tops up the presented zero-balance credential by the invoiced credits.
+    pub fn top_up(
+        &self,
+        caller: &CallerContext,
+        signed_invoice: &[u8],
+        presentation: &CredentialPresentation,
+        now: u64,
+    ) -> Result<CredentialUpdate, IssueError> {
+        self.top_up_with(caller, signed_invoice, presentation, now, Fault::default())
+    }
+
+    /// [`top_up`](Self::top_up) with injected faults. A test hook.
+    pub fn top_up_with(
+        &self,
+        caller: &CallerContext,
+        signed_invoice: &[u8],
+        presentation: &CredentialPresentation,
         now: u64,
         fault: Fault,
-    ) -> Result<CredentialResponse, IssueError> {
+    ) -> Result<CredentialUpdate, IssueError> {
         // One purchase decision at a time in this process; the store lock keeps other
-        // processes out.
+        // processes out, so a load followed by a save is not raced by another writer.
         let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+        let offer = self.check_caller_invoice(caller, signed_invoice)?;
+        let digest = hex::encode(presentation_digest(presentation));
+        let name = hex::encode(offer.purchase_id);
+        if let Some(record) = self.store.load::<TopUpRecord>(&name)? {
+            self.check_record(&name, &record, &offer, &digest)?;
+            self.store.ensure_durable(&name)?;
+            return self.stored_update(&name, &record);
+        }
+        self.check_payment(&offer)?;
+        // Verified before anything is saved: a presentation for another purchase, amount or
+        // window cannot take the purchase or a nullifier.
+        let verified = self
+            .moderator
+            .verify(
+                presentation,
+                0,
+                offer.credits,
+                &mapping::top_up_binding(&offer),
+                now,
+            )
+            .map_err(IssueError::Moderator)?;
+        let nullifier = hex::encode(verified.nullifier());
+        let claim_name = nullifier_name(&nullifier);
+        match self.store.load::<NullifierRecord>(&claim_name)? {
+            Some(claim) => {
+                if claim.format != FORMAT || claim.nullifier != nullifier {
+                    return Err(IssueError::Record {
+                        path: self.store.record_path(&claim_name),
+                        reason: format!("format {} nullifier {}", claim.format, claim.nullifier),
+                    });
+                }
+                if claim.purchase_id != name {
+                    return Err(IssueError::NullifierUsed);
+                }
+                // Left by an earlier call for this purchase that stopped before its record.
+                self.store.ensure_durable(&claim_name)?;
+            }
+            None => {
+                let claim = NullifierRecord {
+                    format: FORMAT,
+                    nullifier: nullifier.clone(),
+                    purchase_id: name.clone(),
+                };
+                self.store
+                    .save_with(&claim_name, &claim, fault.nullifier_save)?;
+                if fault.crash == Some(CrashPoint::AfterNullifier) {
+                    return Err(IssueError::SimulatedCrash(CrashPoint::AfterNullifier));
+                }
+            }
+        }
+        let acceptance = self
+            .moderator
+            .refund(verified, offer.credits)
+            .map_err(IssueError::Moderator)?;
+        let update = acceptance
+            .record()
+            .update()
+            .cloned()
+            .ok_or(IssueError::Configuration(
+                "guac made a refund without an update",
+            ))?;
+        let record = TopUpRecord {
+            format: FORMAT,
+            purchase_id: name.clone(),
+            invoice_digest: hex::encode(offer.invoice_digest),
+            credits: offer.credits,
+            moderator_key_id: hex::encode(self.configuration().key_id()),
+            presentation_digest: digest,
+            nullifier,
+            update: hex::encode(update.to_bytes()),
+        };
+        self.store.save_with(&name, &record, fault.record_save)?;
+        if fault.crash == Some(CrashPoint::AfterRecord) {
+            return Err(IssueError::SimulatedCrash(CrashPoint::AfterRecord));
+        }
+        Ok(update)
+    }
+
+    fn check_caller_invoice(
+        &self,
+        caller: &CallerContext,
+        signed_invoice: &[u8],
+    ) -> Result<CreditOffer, IssueError> {
         let expected = Expected {
             client_node_id: Some(caller.node_id()),
             ..self.expected
         };
-        let offer = match mapping::check_invoice(signed_invoice, &expected, self.configuration()) {
+        match mapping::check_invoice(signed_invoice, &expected, self.configuration()) {
             Err(MappingError::Field {
                 field: "client_node_id",
-            }) => return Err(IssueError::CallerMismatch),
-            result => result?,
-        };
-        if request.endorsement_type() != PqEndorsementPolicy::NotRequired.protocol_type() {
-            return Err(IssueError::EndorsementType);
-        }
-        let digest = hex::encode(request_digest(request));
-        let name = hex::encode(offer.purchase_id);
-        match self.store.load::<IssuanceRecord>(&name)? {
-            Some(record) => {
-                self.check_record(&name, &record, &offer, &digest)?;
-                self.store.ensure_durable(&name)?;
-                match record.stage {
-                    Stage::Issued => self.stored_response(&name, &record),
-                    Stage::Bound => {
-                        let response = self.prepare(request, offer.credits, now)?;
-                        self.save_issued(&name, record, response, fault)
-                    }
-                }
-            }
-            None => {
-                self.check_payment(&offer)?;
-                // Verified before binding: a bad request cannot take the purchase.
-                let response = self.prepare(request, offer.credits, now)?;
-                let record = IssuanceRecord {
-                    format: FORMAT,
-                    purchase_id: name.clone(),
-                    invoice_digest: hex::encode(offer.invoice_digest),
-                    credits: offer.credits,
-                    moderator_key_id: hex::encode(self.configuration().key_id()),
-                    request_digest: digest,
-                    stage: Stage::Bound,
-                    response: None,
-                };
-                self.store.save_with(&name, &record, fault.bind_save)?;
-                if fault.crash == Some(CrashPoint::AfterBind) {
-                    return Err(IssueError::SimulatedCrash(CrashPoint::AfterBind));
-                }
-                self.save_issued(&name, record, response, fault)
-            }
+            }) => Err(IssueError::CallerMismatch),
+            result => Ok(result?),
         }
     }
 
@@ -637,7 +764,7 @@ impl<P: PaymentSource> CreditIssuer<P> {
     fn check_record(
         &self,
         name: &str,
-        record: &IssuanceRecord,
+        record: &TopUpRecord,
         offer: &CreditOffer,
         digest: &str,
     ) -> Result<(), IssueError> {
@@ -667,63 +794,41 @@ impl<P: PaymentSource> CreditIssuer<P> {
                 record.credits, offer.credits
             )));
         }
-        if record.request_digest != digest {
-            return Err(IssueError::RequestMismatch);
-        }
-        if (record.stage == Stage::Issued) != record.response.is_some() {
-            return Err(bad("stage and response disagree".into()));
+        if record.presentation_digest != digest {
+            return Err(IssueError::PresentationMismatch);
         }
         Ok(())
     }
 
-    fn prepare(
-        &self,
-        request: &PqCredentialRequest,
-        credits: u64,
-        now: u64,
-    ) -> Result<CredentialResponse, IssueError> {
-        let issuance = self
-            .moderator
-            .prepare_issuance(request, credits, now)
-            .map_err(IssueError::Moderator)?;
-        if issuance.replay_id().is_some() {
-            return Err(IssueError::Configuration(
-                "the Moderator returned an endorsement replay id",
-            ));
-        }
-        Ok(issuance.into_response())
-    }
-
-    fn save_issued(
+    fn stored_update(
         &self,
         name: &str,
-        mut record: IssuanceRecord,
-        response: CredentialResponse,
-        fault: Fault,
-    ) -> Result<CredentialResponse, IssueError> {
-        record.stage = Stage::Issued;
-        record.response = Some(hex::encode(response.to_bytes()));
-        self.store.save_with(name, &record, fault.issued_save)?;
-        if fault.crash == Some(CrashPoint::AfterIssued) {
-            return Err(IssueError::SimulatedCrash(CrashPoint::AfterIssued));
-        }
-        Ok(response)
-    }
-
-    fn stored_response(
-        &self,
-        name: &str,
-        record: &IssuanceRecord,
-    ) -> Result<CredentialResponse, IssueError> {
+        record: &TopUpRecord,
+    ) -> Result<CredentialUpdate, IssueError> {
         let bad = |reason: String| IssueError::Record {
             path: self.store.record_path(name),
             reason,
         };
-        let hex_response = record
-            .response
-            .as_deref()
-            .ok_or_else(|| bad("issued without a response".into()))?;
-        let bytes = hex::decode(hex_response).map_err(|e| bad(e.to_string()))?;
-        CredentialResponse::from_bytes(&bytes).map_err(|e| bad(e.to_string()))
+        let bytes = hex::decode(&record.update).map_err(|e| bad(e.to_string()))?;
+        CredentialUpdate::from_bytes(&bytes).map_err(|e| bad(e.to_string()))
     }
+}
+
+fn nullifier_name(nullifier_hex: &str) -> String {
+    format!("{NULLIFIER_PREFIX}{nullifier_hex}")
+}
+
+/// Refuses a Moderator this prototype does not handle.
+pub(crate) fn check_moderator(config: &ModeratorConfig) -> Result<(), IssueError> {
+    if !matches!(config.endorsements(), EndorsementPolicy::NotRequired) {
+        return Err(IssueError::Configuration(
+            "only a Moderator that requires no endorsements is supported",
+        ));
+    }
+    if config.initial_balance() != 0 {
+        return Err(IssueError::Configuration(
+            "only a Moderator that issues a zero balance is supported",
+        ));
+    }
+    Ok(())
 }

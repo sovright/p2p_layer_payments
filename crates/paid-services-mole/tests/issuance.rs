@@ -1,4 +1,5 @@
-//! Mock-confirmed payment → real guac PQ Moderator issuance → real PQ Client credential.
+//! Mock-confirmed payment → real guac Moderator: zero-balance issuance, then one top-up of the
+//! invoiced credits → real guac client credential.
 //!
 //! Crashes are simulated: the provider returns at the crash point, the test drops it and opens
 //! the store again, as a restarted process would. No process is killed. Everything is
@@ -9,25 +10,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use ed25519_zebra::SigningKey;
-use guac::pq::{
-    PqClient, PqCredentialRequest, PqEndorsementPolicy, PqIssuanceInput, PqModerator,
-    PqModeratorConfig,
-};
+use guac::protocol::CredentialPresentation;
 use guac::url::Url;
+use guac::vole_mole::act::ISSUE_KEY_BYTES;
+use guac::{Credential, EndorsementPolicy, Moderator, ModeratorConfig};
 use paid_services_mole::client::{ClientError, ClientStage, CreditClient};
 use paid_services_mole::mapping::{self, Expected, MappingError};
 use paid_services_mole::payment::{MockPaymentSource, PaymentStatus};
 use paid_services_mole::provider::{
-    create_moderator_key, create_moderator_key_with, load_moderator, CallerContext, CrashPoint,
-    CreditIssuer, Fault, IssueError, KeyFault, KeyFileError, ProviderSettings, Stage,
+    create_moderator_key, create_moderator_key_with, load_moderator, moderator_from_secret,
+    presentation_digest, CallerContext, CrashPoint, CreditIssuer, Fault, IssueError, KeyFault,
+    KeyFileError, ProviderSettings, RESULT_RETENTION_SECONDS,
 };
 use paid_services_mole::store::{SaveFault, StoreError};
 use paid_services_types::codec::{self, Invoice, Network, Terms};
 
+/// The start of a 30-second guac challenge window.
 const NOW: u64 = 1_800_000_000;
 const ISSUER_SEED: [u8; 32] = [7; 32];
-const MODERATOR_SECRET: [u8; 32] = [3; 32];
-const OTHER_MODERATOR_SECRET: [u8; 32] = [4; 32];
+const MODERATOR_SECRET: [u8; ISSUE_KEY_BYTES] = [3; ISSUE_KEY_BYTES];
+const OTHER_MODERATOR_SECRET: [u8; ISSUE_KEY_BYTES] = [4; ISSUE_KEY_BYTES];
 const PROVIDER: [u8; 32] = [0x50; 32];
 const CLIENT: [u8; 32] = [0xc1; 32];
 const AMOUNT: u64 = 250_000;
@@ -49,14 +51,8 @@ fn endpoint() -> Url {
     Url::parse("https://provider.invalid/mole").unwrap()
 }
 
-fn moderator_from(secret: &[u8; 32]) -> PqModerator {
-    PqModerator::from_secret_bytes(
-        secret,
-        endpoint(),
-        CONTEXT.to_vec(),
-        PqEndorsementPolicy::NotRequired,
-    )
-    .unwrap()
+fn moderator_from(secret: &[u8; ISSUE_KEY_BYTES]) -> Moderator {
+    moderator_from_secret(secret, &endpoint(), CONTEXT.to_vec()).unwrap()
 }
 
 fn issuer_key() -> SigningKey {
@@ -85,7 +81,7 @@ fn client_expected() -> Expected {
     }
 }
 
-fn invoice(purchase: u8, credits: u64, config: &PqModeratorConfig) -> Invoice {
+fn invoice(purchase: u8, credits: u64, config: &ModeratorConfig) -> Invoice {
     Invoice {
         network: Network::Test,
         issuer_key: codec::public_key_bytes(&issuer_key()),
@@ -114,7 +110,7 @@ struct Env {
     provider_dir: PathBuf,
     client_dir: PathBuf,
     payments: Arc<MockPaymentSource>,
-    config: PqModeratorConfig,
+    config: ModeratorConfig,
 }
 
 impl Env {
@@ -156,51 +152,101 @@ impl Env {
         self.payments.confirm([purchase; 16], AMOUNT);
     }
 
-    /// A second, independent client's request for the same purchase.
-    fn other_request(&self) -> PqCredentialRequest {
-        let challenge = moderator_from(&MODERATOR_SECRET)
-            .redemption_challenge(NOW)
+    /// Step 1 on `client`: begin, issue, finish the zero-balance credential.
+    fn issue_zero(&self, issuer: &Issuer, client: &CreditClient, purchase: u8) {
+        let signed = self.signed(purchase);
+        let request = client.begin(&signed, issuer.configuration()).unwrap();
+        let response = issuer.issue(&caller(), &signed, &request, NOW).unwrap();
+        client
+            .finish_issuance(&[purchase; 16], &response, &self.config)
             .unwrap();
-        PqClient
-            .request_credential(
-                PqIssuanceInput::WithoutEndorsement,
-                CREDITS,
-                &self.config,
-                &challenge,
-            )
+    }
+
+    /// Steps 1 and 2 on `client`: the presentation for the purchase's top-up challenge made at
+    /// `now`.
+    fn presented(
+        &self,
+        issuer: &Issuer,
+        client: &CreditClient,
+        purchase: u8,
+        now: u64,
+    ) -> CredentialPresentation {
+        self.issue_zero(issuer, client, purchase);
+        let challenge = issuer
+            .challenge(&caller(), &self.signed(purchase), now)
+            .unwrap();
+        client
+            .present(&[purchase; 16], &challenge, &self.config)
             .unwrap()
-            .0
+    }
+
+    /// A zero-balance credential outside the client store.
+    fn loose_credential(&self, issuer: &Issuer, purchase: u8) -> Credential {
+        let (request, pending) = self.config.request_credential().unwrap();
+        let response = issuer
+            .issue(&caller(), &self.signed(purchase), &request, NOW)
+            .unwrap();
+        pending.finalize(&response).unwrap()
+    }
+
+    /// A second, independent presentation for the same purchase's challenge.
+    fn other_presentation(&self, issuer: &Issuer, purchase: u8) -> CredentialPresentation {
+        let challenge = issuer
+            .challenge(&caller(), &self.signed(purchase), NOW)
+            .unwrap();
+        self.loose_credential(issuer, purchase)
+            .present(&challenge)
+            .unwrap()
+            .presentation()
+            .clone()
     }
 }
 
-fn same_request(a: &PqCredentialRequest, b: &PqCredentialRequest) -> bool {
-    a.endorsement_type() == b.endorsement_type()
-        && a.redemption() == b.redemption()
-        && a.issuance() == b.issuance()
+fn record_name(purchase: u8) -> String {
+    hex::encode([purchase; 16])
 }
 
 #[test]
-fn a_confirmed_purchase_issues_a_credential_with_the_invoiced_credits() {
+fn a_confirmed_purchase_tops_up_a_credential_with_the_invoiced_credits() {
     let env = Env::new("happy");
     env.confirm(1);
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(1);
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
+    let request = client.begin(&signed, issuer.configuration()).unwrap();
+    assert_eq!(
+        client.record(&[1; 16]).unwrap().unwrap().stage,
+        ClientStage::Issuing
+    );
+    let response = issuer.issue(&caller(), &signed, &request, NOW).unwrap();
+    // Issuance records nothing on the provider.
+    assert_eq!(issuer.record(&[1; 16]).unwrap(), None);
+    client
+        .finish_issuance(&[1; 16], &response, &env.config)
         .unwrap();
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
-    let credential = client.finish(&[1; 16], &response, &env.config).unwrap();
+    assert_eq!(
+        client.record(&[1; 16]).unwrap().unwrap().stage,
+        ClientStage::Issued
+    );
+    let challenge = issuer.challenge(&caller(), &signed, NOW).unwrap();
+    assert_eq!((challenge.spend(), challenge.max_top_up()), (0, CREDITS));
+    let presentation = client.present(&[1; 16], &challenge, &env.config).unwrap();
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
+        .unwrap();
+    let credential = client.finish(&[1; 16], &update, &env.config).unwrap();
     assert_eq!(credential.balance(), CREDITS);
 
     let record = issuer.record(&[1; 16]).unwrap().unwrap();
-    assert_eq!(record.stage, Stage::Issued);
     assert_eq!(record.credits, CREDITS);
     assert_eq!(record.moderator_key_id, hex::encode(env.config.key_id()));
+    assert_eq!(
+        record.presentation_digest,
+        hex::encode(presentation_digest(&presentation))
+    );
+    assert_eq!(record.update, hex::encode(update.to_bytes()));
+    let claim = issuer.nullifier_record(&record.nullifier).unwrap().unwrap();
+    assert_eq!(claim.purchase_id, record_name(1));
     assert_eq!(
         client.record(&[1; 16]).unwrap().unwrap().stage,
         ClientStage::Complete
@@ -210,11 +256,16 @@ fn a_confirmed_purchase_issues_a_credential_with_the_invoiced_credits() {
     // finish on a complete purchase returns the stored credential.
     assert_eq!(
         client
-            .finish(&[1; 16], &response, &env.config)
+            .finish(&[1; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
     );
+    // No new zero-balance credential for a topped-up purchase.
+    assert!(matches!(
+        issuer.issue(&caller(), &signed, &request, NOW),
+        Err(IssueError::AlreadyToppedUp)
+    ));
 }
 
 #[test]
@@ -223,20 +274,11 @@ fn only_an_explicitly_confirmed_payment_of_the_invoiced_amount_authorises() {
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(2);
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
-        .unwrap();
+    let request = client.begin(&signed, issuer.configuration()).unwrap();
 
     let refuse = |expect: &dyn Fn(&IssueError) -> bool| {
-        let err = issuer
-            .handle(&caller(), &signed, &request, NOW)
-            .unwrap_err();
+        let err = issuer.issue(&caller(), &signed, &request, NOW).unwrap_err();
         assert!(expect(&err), "{err}");
-        assert_eq!(issuer.record(&[2; 16]).unwrap(), None, "nothing bound");
     };
     refuse(&|e| matches!(e, IssueError::NotPaid(PaymentStatus::Unknown)));
     env.payments.mark_pending([2; 16]);
@@ -250,38 +292,59 @@ fn only_an_explicitly_confirmed_payment_of_the_invoiced_amount_authorises() {
     refuse(&|e| matches!(e, IssueError::AmountMismatch { .. }));
 
     env.confirm(2);
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
+    let response = issuer.issue(&caller(), &signed, &request, NOW).unwrap();
+    client
+        .finish_issuance(&[2; 16], &response, &env.config)
+        .unwrap();
+    let challenge = issuer.challenge(&caller(), &signed, NOW).unwrap();
+    let presentation = client.present(&[2; 16], &challenge, &env.config).unwrap();
+    // The payment is checked again at the top-up while the purchase has no record.
+    env.payments.mark_pending([2; 16]);
+    assert!(matches!(
+        issuer.top_up(&caller(), &signed, &presentation, NOW),
+        Err(IssueError::NotPaid(PaymentStatus::Pending))
+    ));
+    assert_eq!(issuer.record(&[2; 16]).unwrap(), None, "nothing recorded");
+    env.confirm(2);
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
+        .unwrap();
     assert_eq!(
         client
-            .finish(&[2; 16], &response, &env.config)
+            .finish(&[2; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
     );
+    // Once recorded, the record is the authorisation.
+    env.payments.mark_pending([2; 16]);
+    assert_eq!(
+        issuer
+            .top_up(&caller(), &signed, &presentation, NOW)
+            .unwrap()
+            .to_bytes(),
+        update.to_bytes()
+    );
 }
 
 #[test]
-fn the_same_request_again_gets_the_same_stored_bytes() {
+fn the_same_presentation_again_gets_the_same_stored_bytes_even_after_its_window() {
     let env = Env::new("repeat");
     env.confirm(4);
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(4);
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
+    let presentation = env.presented(&issuer, &client, 4, NOW);
+    let first = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
-    let first = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     let record = issuer.record(&[4; 16]).unwrap().unwrap();
-    // The first answer is lost; the client resends its stored request, later.
-    let (stored_invoice, resent) = client.pending_request(&[4; 16]).unwrap();
+    // The first answer is lost; the client resends its stored presentation, an hour later.
+    let (stored_invoice, resent) = client.pending_presentation(&[4; 16], &env.config).unwrap();
     assert_eq!(stored_invoice, signed);
-    assert!(same_request(&resent, &request));
+    assert_eq!(resent, presentation);
     let second = issuer
-        .handle(&caller(), &signed, &resent, NOW + 3_600)
+        .top_up(&caller(), &signed, &resent, NOW + 3_600)
         .unwrap();
     assert_eq!(first.to_bytes(), second.to_bytes());
     assert_eq!(issuer.record(&[4; 16]).unwrap().unwrap(), record);
@@ -295,98 +358,83 @@ fn the_same_request_again_gets_the_same_stored_bytes() {
 }
 
 #[test]
-fn another_request_for_a_bound_or_issued_purchase_is_refused() {
+fn another_presentation_or_invoice_for_a_topped_up_purchase_is_refused() {
     let env = Env::new("other");
     env.confirm(5);
     let signed = env.signed(5);
     let issuer = env.issuer();
     let client = env.client();
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
+    let presentation = env.presented(&issuer, &client, 5, NOW);
+    issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
-
-    // Bound, not issued.
-    let fault = Fault {
-        crash: Some(CrashPoint::AfterBind),
-        ..Fault::default()
-    };
+    let record = issuer.record(&[5; 16]).unwrap().unwrap();
+    // A fresh zero-balance credential can no longer be issued for it, so make the other
+    // presentation from one issued before the top-up.
+    let env2 = Env::new("other-2");
+    env2.confirm(5);
+    let issuer2 = env2.issuer();
+    let other = env2.other_presentation(&issuer2, 5);
+    drop(issuer2);
     assert!(matches!(
-        issuer.handle_with(&caller(), &signed, &request, NOW, fault),
-        Err(IssueError::SimulatedCrash(CrashPoint::AfterBind))
+        issuer.top_up(&caller(), &signed, &other, NOW),
+        Err(IssueError::PresentationMismatch)
     ));
-    drop(issuer);
-    let issuer = env.issuer();
-    let bound = issuer.record(&[5; 16]).unwrap().unwrap();
-    assert_eq!(bound.stage, Stage::Bound);
-    assert!(matches!(
-        issuer.handle(&caller(), &signed, &env.other_request(), NOW),
-        Err(IssueError::RequestMismatch)
-    ));
-    assert_eq!(issuer.record(&[5; 16]).unwrap().unwrap(), bound);
-
-    // Issued.
-    issuer.handle(&caller(), &signed, &request, NOW).unwrap();
-    let issued = issuer.record(&[5; 16]).unwrap().unwrap();
-    assert_eq!(issued.request_digest, bound.request_digest);
-    assert!(matches!(
-        issuer.handle(&caller(), &signed, &env.other_request(), NOW),
-        Err(IssueError::RequestMismatch)
-    ));
-    assert_eq!(issuer.record(&[5; 16]).unwrap().unwrap(), issued);
+    assert_eq!(issuer.record(&[5; 16]).unwrap().unwrap(), record);
 
     // Another signed invoice for the same purchase id.
-    let mut other = invoice(5, CREDITS, &env.config);
-    other.offer_id = "credits-40-b".into();
+    let mut changed = invoice(5, CREDITS, &env.config);
+    changed.offer_id = "credits-40-b".into();
     assert!(matches!(
-        issuer.handle(&caller(), &sign(&other), &request, NOW),
+        issuer.top_up(&caller(), &sign(&changed), &presentation, NOW),
         Err(IssueError::InvoiceMismatch)
     ));
 }
 
 #[test]
-fn concurrent_different_requests_bind_exactly_one() {
+fn concurrent_different_presentations_top_up_exactly_one() {
     let env = Env::new("concurrent-different");
     env.confirm(6);
     let signed = env.signed(6);
     let issuer = env.issuer();
-    let requests: Vec<_> = (0..6).map(|_| env.other_request()).collect();
+    let presentations: Vec<_> = (0..6).map(|_| env.other_presentation(&issuer, 6)).collect();
     let results: Vec<_> = std::thread::scope(|s| {
-        let handles: Vec<_> = requests
+        let handles: Vec<_> = presentations
             .iter()
-            .map(|r| s.spawn(|| issuer.handle(&caller(), &signed, r, NOW)))
+            .map(|p| s.spawn(|| issuer.top_up(&caller(), &signed, p, NOW)))
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let ok = results.iter().filter(|r| r.is_ok()).count();
     let mismatch = results
         .iter()
-        .filter(|r| matches!(r, Err(IssueError::RequestMismatch)))
+        .filter(|r| matches!(r, Err(IssueError::PresentationMismatch)))
         .count();
-    assert_eq!((ok, mismatch), (1, requests.len() - 1), "{results:?}");
+    assert_eq!((ok, mismatch), (1, presentations.len() - 1), "{results:?}");
     let record = issuer.record(&[6; 16]).unwrap().unwrap();
     let winner = results.iter().position(|r| r.is_ok()).unwrap();
     assert_eq!(
-        record.request_digest,
-        hex::encode(paid_services_mole::provider::request_digest(
-            &requests[winner]
-        ))
+        record.presentation_digest,
+        hex::encode(presentation_digest(&presentations[winner]))
     );
 }
 
 #[test]
-fn concurrent_copies_of_one_request_all_get_the_same_bytes() {
+fn concurrent_copies_of_one_presentation_all_get_the_same_bytes() {
     let env = Env::new("concurrent-same");
     env.confirm(7);
     let signed = env.signed(7);
     let issuer = env.issuer();
-    let request = env.other_request();
+    let presentation = env.other_presentation(&issuer, 7);
     let results: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..4)
-            .map(|_| s.spawn(|| issuer.handle(&caller(), &signed, &request, NOW).unwrap()))
+            .map(|_| {
+                s.spawn(|| {
+                    issuer
+                        .top_up(&caller(), &signed, &presentation, NOW)
+                        .unwrap()
+                })
+            })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -396,48 +444,43 @@ fn concurrent_copies_of_one_request_all_get_the_same_bytes() {
 }
 
 #[test]
-fn crash_after_bind_before_the_answer_is_saved() {
-    let env = Env::new("crash-bind");
+fn crash_after_the_nullifier_claim_before_the_record() {
+    let env = Env::new("crash-nullifier");
     env.confirm(8);
     let signed = env.signed(8);
     let client = env.client();
     let issuer = env.issuer();
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
-        .unwrap();
+    let presentation = env.presented(&issuer, &client, 8, NOW);
     let fault = Fault {
-        crash: Some(CrashPoint::AfterBind),
+        crash: Some(CrashPoint::AfterNullifier),
         ..Fault::default()
     };
     assert!(matches!(
-        issuer.handle_with(&caller(), &signed, &request, NOW, fault),
-        Err(IssueError::SimulatedCrash(CrashPoint::AfterBind))
+        issuer.top_up_with(&caller(), &signed, &presentation, NOW, fault),
+        Err(IssueError::SimulatedCrash(CrashPoint::AfterNullifier))
     ));
     drop(issuer);
 
-    // Restart. The purchase is bound, with no answer stored or released.
+    // Restart. No record, no answer released; the claim names this purchase.
     let issuer = env.issuer();
-    let record = issuer.record(&[8; 16]).unwrap().unwrap();
-    assert_eq!(
-        (record.stage, record.response.as_deref()),
-        (Stage::Bound, None)
-    );
-    // The payment source is not asked again once the purchase is bound.
-    env.payments.mark_pending([8; 16]);
-    let (_, resent) = client.pending_request(&[8; 16]).unwrap();
-    let response = issuer
-        .handle(&caller(), &signed, &resent, NOW + 120)
+    assert_eq!(issuer.record(&[8; 16]).unwrap(), None);
+    let (_, resent) = client.pending_presentation(&[8; 16], &env.config).unwrap();
+    let update = issuer
+        .top_up(&caller(), &signed, &resent, NOW + 10)
         .unwrap();
     let record = issuer.record(&[8; 16]).unwrap().unwrap();
-    assert_eq!(record.stage, Stage::Issued);
-    assert_eq!(record.response, Some(hex::encode(response.to_bytes())));
+    assert_eq!(record.update, hex::encode(update.to_bytes()));
+    assert_eq!(
+        issuer
+            .nullifier_record(&record.nullifier)
+            .unwrap()
+            .unwrap()
+            .purchase_id,
+        record_name(8)
+    );
     assert_eq!(
         client
-            .finish(&[8; 16], &response, &env.config)
+            .finish(&[8; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
@@ -445,78 +488,67 @@ fn crash_after_bind_before_the_answer_is_saved() {
 }
 
 #[test]
-fn crash_after_the_answer_is_saved_loses_only_the_reply() {
-    let env = Env::new("crash-issued");
+fn crash_after_the_record_is_saved_loses_only_the_reply() {
+    let env = Env::new("crash-record");
     env.confirm(9);
     let signed = env.signed(9);
     let client = env.client();
     let issuer = env.issuer();
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
-        .unwrap();
+    let presentation = env.presented(&issuer, &client, 9, NOW);
     let fault = Fault {
-        crash: Some(CrashPoint::AfterIssued),
+        crash: Some(CrashPoint::AfterRecord),
         ..Fault::default()
     };
     assert!(matches!(
-        issuer.handle_with(&caller(), &signed, &request, NOW, fault),
-        Err(IssueError::SimulatedCrash(CrashPoint::AfterIssued))
+        issuer.top_up_with(&caller(), &signed, &presentation, NOW, fault),
+        Err(IssueError::SimulatedCrash(CrashPoint::AfterRecord))
     ));
     drop(issuer);
 
     let issuer = env.issuer();
     let record = issuer.record(&[9; 16]).unwrap().unwrap();
-    assert_eq!(record.stage, Stage::Issued);
-    let stored = record.response.clone().unwrap();
-    let (_, resent) = client.pending_request(&[9; 16]).unwrap();
-    let response = issuer.handle(&caller(), &signed, &resent, NOW).unwrap();
-    assert_eq!(hex::encode(response.to_bytes()), stored);
+    let (_, resent) = client.pending_presentation(&[9; 16], &env.config).unwrap();
+    // Past the challenge window: the stored answer does not need the presentation verified.
+    let update = issuer
+        .top_up(&caller(), &signed, &resent, NOW + 600)
+        .unwrap();
+    assert_eq!(hex::encode(update.to_bytes()), record.update);
     assert_eq!(issuer.record(&[9; 16]).unwrap().unwrap(), record);
     assert_eq!(
         client
-            .finish(&[9; 16], &response, &env.config)
+            .finish(&[9; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
     );
 }
 
-/// Each save fault at the `bound` save, then the next call on the same provider and after a
+/// Each save fault at the nullifier claim, then the next call on the same provider and after a
 /// reopen.
 #[test]
-fn bind_save_faults_follow_the_commit_point() {
+fn nullifier_save_faults_follow_the_commit_point() {
     let cases = [
         (SaveFault::BeforeRename, false, false),
         (SaveFault::RenameFails, false, true),
         (SaveFault::RenameFailsAfterReplacing, true, true),
         (SaveFault::AfterRename, true, false),
     ];
-    for (i, (fault, record_visible, unsettled)) in cases.into_iter().enumerate() {
-        let env = Env::new(&format!("bind-fault-{i}"));
+    for (i, (fault, claim_visible, unsettled)) in cases.into_iter().enumerate() {
+        let env = Env::new(&format!("nullifier-fault-{i}"));
         let purchase = 10 + i as u8;
         env.confirm(purchase);
         let signed = env.signed(purchase);
         let client = env.client();
         let issuer = env.issuer();
-        let request = client
-            .begin(
-                &signed,
-                issuer.configuration(),
-                &issuer.challenge(NOW).unwrap(),
-            )
-            .unwrap();
+        let presentation = env.presented(&issuer, &client, purchase, NOW);
         let err = issuer
-            .handle_with(
+            .top_up_with(
                 &caller(),
                 &signed,
-                &request,
+                &presentation,
                 NOW,
                 Fault {
-                    bind_save: Some(fault),
+                    nullifier_save: Some(fault),
                     ..Fault::default()
                 },
             )
@@ -533,16 +565,21 @@ fn bind_save_faults_follow_the_commit_point() {
             }
         };
         assert!(expected, "{fault:?}: {err}");
-        let record = issuer.record(&[purchase; 16]).unwrap();
-        assert_eq!(record.is_some(), record_visible, "{fault:?}");
-        if let Some(r) = &record {
-            assert_eq!(r.stage, Stage::Bound);
-        }
+        assert_eq!(issuer.record(&[purchase; 16]).unwrap(), None, "{fault:?}");
+        let claims = std::fs::read_dir(env.provider_dir.join("records"))
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("nullifier-") && name.ends_with(".json")
+            })
+            .count();
+        assert_eq!(claims == 1, claim_visible, "{fault:?}");
 
         let issuer = if unsettled {
             // Nothing more is saved until the store is opened again.
             assert!(matches!(
-                issuer.handle(&caller(), &signed, &request, NOW),
+                issuer.top_up(&caller(), &signed, &presentation, NOW),
                 Err(IssueError::Store(StoreError::Unsettled))
             ));
             drop(issuer);
@@ -550,16 +587,12 @@ fn bind_save_faults_follow_the_commit_point() {
         } else {
             issuer
         };
-        if record_visible {
-            assert!(matches!(
-                issuer.handle(&caller(), &signed, &env.other_request(), NOW),
-                Err(IssueError::RequestMismatch)
-            ));
-        }
-        let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
+        let update = issuer
+            .top_up(&caller(), &signed, &presentation, NOW + 1)
+            .unwrap();
         assert_eq!(
             client
-                .finish(&[purchase; 16], &response, &env.config)
+                .finish(&[purchase; 16], &update, &env.config)
                 .unwrap()
                 .balance(),
             CREDITS,
@@ -568,62 +601,59 @@ fn bind_save_faults_follow_the_commit_point() {
     }
 }
 
-/// Save faults at the `issued` save: no answer is released, and the next call answers.
+/// Save faults at the record save: no answer is released, and the next call answers. A record
+/// that landed but is not known durable is answered from, not made again.
 #[test]
-fn issued_save_faults_release_nothing_until_the_answer_is_durable() {
+fn record_save_faults_release_nothing_until_the_answer_is_durable() {
     for (i, fault) in [SaveFault::BeforeRename, SaveFault::AfterRename]
         .into_iter()
         .enumerate()
     {
-        let env = Env::new(&format!("issued-fault-{i}"));
+        let env = Env::new(&format!("record-fault-{i}"));
         let purchase = 20 + i as u8;
         env.confirm(purchase);
         let signed = env.signed(purchase);
         let client = env.client();
         let issuer = env.issuer();
-        let request = client
-            .begin(
-                &signed,
-                issuer.configuration(),
-                &issuer.challenge(NOW).unwrap(),
-            )
-            .unwrap();
+        let presentation = env.presented(&issuer, &client, purchase, NOW);
         let err = issuer
-            .handle_with(
+            .top_up_with(
                 &caller(),
                 &signed,
-                &request,
+                &presentation,
                 NOW,
                 Fault {
-                    issued_save: Some(fault),
+                    record_save: Some(fault),
                     ..Fault::default()
                 },
             )
             .unwrap_err();
-        let record = issuer.record(&[purchase; 16]).unwrap().unwrap();
+        let record = issuer.record(&[purchase; 16]).unwrap();
         match fault {
             SaveFault::BeforeRename => {
                 assert!(matches!(
                     err,
                     IssueError::Store(StoreError::NotSaved { .. })
                 ));
-                assert_eq!(record.stage, Stage::Bound);
+                assert_eq!(record, None);
             }
             _ => {
                 assert!(matches!(
                     err,
                     IssueError::Store(StoreError::NotDurable { .. })
                 ));
-                assert_eq!(record.stage, Stage::Issued);
+                assert!(record.is_some());
             }
         }
-        let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
-        if let Some(stored) = &record.response {
-            assert_eq!(&hex::encode(response.to_bytes()), stored);
+        let update = issuer
+            .top_up(&caller(), &signed, &presentation, NOW + 1)
+            .unwrap();
+        if let Some(stored) = &record {
+            assert_eq!(hex::encode(update.to_bytes()), stored.update);
         }
         assert_eq!(
             client
-                .finish(&[purchase; 16], &response, &env.config)
+                .finish(&[purchase; 16], &update, &env.config)
                 .unwrap()
                 .balance(),
             CREDITS
@@ -632,56 +662,52 @@ fn issued_save_faults_release_nothing_until_the_answer_is_durable() {
 }
 
 #[test]
-fn a_restarted_client_resumes_the_same_request_before_and_after_sending() {
+fn a_restarted_client_resumes_the_same_request_and_presentation() {
     let env = Env::new("client-restart");
     env.confirm(30);
-    env.confirm(31);
     let issuer = env.issuer();
-    let challenge = issuer.challenge(NOW).unwrap();
+    let signed = env.signed(30);
 
-    // Crash before sending.
+    // Crash before sending the request.
     let client = env.client();
-    let signed_a = env.signed(30);
-    let request_a = client
-        .begin(&signed_a, issuer.configuration(), &challenge)
-        .unwrap();
+    let request = client.begin(&signed, issuer.configuration()).unwrap();
     drop(client);
     let client = env.client();
-    let (_, resent_a) = client.pending_request(&[30; 16]).unwrap();
-    assert!(same_request(&resent_a, &request_a));
+    let (stored_invoice, resent) = client.pending_issuance(&[30; 16]).unwrap();
+    assert_eq!(stored_invoice, signed);
+    assert_eq!(resent.to_bytes(), request.to_bytes());
     assert!(matches!(
-        client.begin(&signed_a, issuer.configuration(), &challenge),
+        client.begin(&signed, issuer.configuration()),
         Err(ClientError::AlreadyStarted)
     ));
-    let response_a = issuer.handle(&caller(), &signed_a, &resent_a, NOW).unwrap();
-    assert_eq!(
-        client
-            .finish(&[30; 16], &response_a, &env.config)
-            .unwrap()
-            .balance(),
-        CREDITS
-    );
-
-    // Crash after sending, before finishing; the provider restarts too.
-    let signed_b = env.signed(31);
-    let request_b = client
-        .begin(&signed_b, issuer.configuration(), &challenge)
+    let response = issuer.issue(&caller(), &signed, &resent, NOW).unwrap();
+    client
+        .finish_issuance(&[30; 16], &response, &env.config)
         .unwrap();
+    // A second finish_issuance does not look at its answer.
+    client
+        .finish_issuance(&[30; 16], &response, &env.config)
+        .unwrap();
+
+    // Crash after sending the presentation; the provider restarts too.
+    let challenge = issuer.challenge(&caller(), &signed, NOW).unwrap();
+    let presentation = client.present(&[30; 16], &challenge, &env.config).unwrap();
     let lost = issuer
-        .handle(&caller(), &signed_b, &request_b, NOW)
+        .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
     drop(client);
     drop(issuer);
     let client = env.client();
     let issuer = env.issuer();
-    let (_, resent_b) = client.pending_request(&[31; 16]).unwrap();
-    let response_b = issuer
-        .handle(&caller(), &signed_b, &resent_b, NOW + 60)
+    let (_, resent) = client.pending_presentation(&[30; 16], &env.config).unwrap();
+    assert_eq!(resent, presentation);
+    let update = issuer
+        .top_up(&caller(), &signed, &resent, NOW + 60)
         .unwrap();
-    assert_eq!(lost.to_bytes(), response_b.to_bytes());
+    assert_eq!(lost.to_bytes(), update.to_bytes());
     assert_eq!(
         client
-            .finish(&[31; 16], &response_b, &env.config)
+            .finish(&[30; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
@@ -695,28 +721,23 @@ fn client_save_faults_hand_out_nothing_unsaved() {
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(32);
-    let challenge = issuer.challenge(NOW).unwrap();
 
     // begin: nothing saved, so no request leaves and none is stored.
     assert!(matches!(
         client.begin_with(
             &signed,
             issuer.configuration(),
-            &challenge,
             Some(SaveFault::BeforeRename)
         ),
         Err(ClientError::Store(StoreError::NotSaved { .. }))
     ));
     assert_eq!(client.record(&[32; 16]).unwrap(), None);
-    let request = client
-        .begin(&signed, issuer.configuration(), &challenge)
-        .unwrap();
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
+    let request = client.begin(&signed, issuer.configuration()).unwrap();
+    let response = issuer.issue(&caller(), &signed, &request, NOW).unwrap();
 
-    // finish: the credential is not stored, the record stays pending, and a second finish
-    // with the same answer completes it.
+    // finish_issuance: not stored, the purchase stays issuing, and a retry finishes it.
     assert!(matches!(
-        client.finish_with(
+        client.finish_issuance_with(
             &[32; 16],
             &response,
             &env.config,
@@ -726,11 +747,49 @@ fn client_save_faults_hand_out_nothing_unsaved() {
     ));
     assert_eq!(
         client.record(&[32; 16]).unwrap().unwrap().stage,
-        ClientStage::Pending
+        ClientStage::Issuing
+    );
+    client
+        .finish_issuance(&[32; 16], &response, &env.config)
+        .unwrap();
+
+    // present: nothing saved, so the presentation does not leave; the purchase stays issued.
+    let challenge = issuer.challenge(&caller(), &signed, NOW).unwrap();
+    assert!(matches!(
+        client.present_with(
+            &[32; 16],
+            &challenge,
+            &env.config,
+            Some(SaveFault::BeforeRename)
+        ),
+        Err(ClientError::Store(StoreError::NotSaved { .. }))
+    ));
+    assert_eq!(
+        client.record(&[32; 16]).unwrap().unwrap().stage,
+        ClientStage::Issued
+    );
+    let presentation = client.present(&[32; 16], &challenge, &env.config).unwrap();
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
+        .unwrap();
+
+    // finish: not stored, the purchase stays presenting, and a retry completes it.
+    assert!(matches!(
+        client.finish_with(
+            &[32; 16],
+            &update,
+            &env.config,
+            Some(SaveFault::BeforeRename)
+        ),
+        Err(ClientError::Store(StoreError::NotSaved { .. }))
+    ));
+    assert_eq!(
+        client.record(&[32; 16]).unwrap().unwrap().stage,
+        ClientStage::Presenting
     );
     assert_eq!(
         client
-            .finish(&[32; 16], &response, &env.config)
+            .finish(&[32; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
@@ -738,44 +797,207 @@ fn client_save_faults_hand_out_nothing_unsaved() {
 }
 
 #[test]
-fn requests_for_other_credits_or_invalid_proofs_never_bind() {
-    let env = Env::new("bad-requests");
+fn presentations_for_another_purchase_amount_or_a_tampered_one_never_top_up() {
+    let env = Env::new("bad-presentations");
     env.confirm(40);
+    env.confirm(42);
     let issuer = env.issuer();
     let signed = env.signed(40);
-    let challenge = issuer.challenge(NOW).unwrap();
 
-    let (wrong_credits, _) = PqClient
-        .request_credential(
-            PqIssuanceInput::WithoutEndorsement,
-            CREDITS + 1,
-            &env.config,
-            &challenge,
-        )
-        .unwrap();
+    // Presented against another purchase's challenge (another binding).
+    let for_42 = env.other_presentation(&issuer, 42);
     assert!(matches!(
-        issuer.handle(&caller(), &signed, &wrong_credits, NOW),
-        Err(IssueError::Moderator(guac::Error::Amount))
-    ));
-    assert_eq!(issuer.record(&[40; 16]).unwrap(), None);
-
-    let good = env.other_request();
-    let mut issuance = good.issuance().to_vec();
-    let last = issuance.len() - 1;
-    issuance[last] ^= 1;
-    let tampered =
-        PqCredentialRequest::from_parts(good.endorsement_type(), good.redemption(), &issuance)
-            .unwrap();
-    assert!(matches!(
-        issuer.handle(&caller(), &signed, &tampered, NOW),
+        issuer.top_up(&caller(), &signed, &for_42, NOW),
         Err(IssueError::Moderator(_))
     ));
+    // Presented against a challenge for other credits (same binding).
+    let mut more = invoice(40, CREDITS + 1, &env.config);
+    more.offer_id = "credits-41".into();
+    let more_challenge = issuer.challenge(&caller(), &sign(&more), NOW).unwrap();
+    assert_eq!(more_challenge.max_top_up(), CREDITS + 1);
+    let for_more = env
+        .loose_credential(&issuer, 40)
+        .present(&more_challenge)
+        .unwrap()
+        .presentation()
+        .clone();
+    assert!(matches!(
+        issuer.top_up(&caller(), &signed, &for_more, NOW),
+        Err(IssueError::Moderator(_))
+    ));
+    // A tampered presentation.
+    let good = env.other_presentation(&issuer, 40);
+    let mut bytes = good.to_bytes();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    if let Ok(tampered) = CredentialPresentation::from_bytes(&bytes) {
+        assert!(matches!(
+            issuer.top_up(&caller(), &signed, &tampered, NOW),
+            Err(IssueError::Moderator(_))
+        ));
+    }
     assert_eq!(issuer.record(&[40; 16]).unwrap(), None);
-
-    issuer.handle(&caller(), &signed, &good, NOW).unwrap();
     assert_eq!(
-        issuer.record(&[40; 16]).unwrap().unwrap().stage,
-        Stage::Issued
+        std::fs::read_dir(env.provider_dir.join("records"))
+            .unwrap()
+            .count(),
+        0,
+        "refused presentations leave no claim"
+    );
+
+    issuer.top_up(&caller(), &signed, &good, NOW).unwrap();
+    assert!(issuer.record(&[40; 16]).unwrap().is_some());
+}
+
+#[test]
+fn the_client_refuses_a_challenge_for_other_amounts() {
+    let env = Env::new("client-challenge");
+    env.confirm(43);
+    let issuer = env.issuer();
+    let client = env.client();
+    env.issue_zero(&issuer, &client, 43);
+    let mut more = invoice(43, CREDITS + 1, &env.config);
+    more.offer_id = "credits-41".into();
+    let wrong = issuer.challenge(&caller(), &sign(&more), NOW).unwrap();
+    assert!(matches!(
+        client.present(&[43; 16], &wrong, &env.config),
+        Err(ClientError::WrongChallenge { max_top_up, credits, .. })
+            if max_top_up == CREDITS + 1 && credits == CREDITS
+    ));
+    let spend = moderator_from(&MODERATOR_SECRET)
+        .challenge(1, CREDITS, b"anything", NOW)
+        .unwrap();
+    assert!(matches!(
+        client.present(&[43; 16], &spend, &env.config),
+        Err(ClientError::WrongChallenge { spend: 1, .. })
+    ));
+    assert_eq!(
+        client.record(&[43; 16]).unwrap().unwrap().stage,
+        ClientStage::Issued
+    );
+}
+
+/// One zero-balance credential, presented once per purchase: the nullifier is the same, so
+/// only the first purchase is topped up.
+#[test]
+fn one_credential_cannot_be_topped_up_for_two_purchases() {
+    let env = Env::new("nullifier-reuse");
+    env.confirm(44);
+    env.confirm(45);
+    let issuer = env.issuer();
+    let credential = env.loose_credential(&issuer, 44);
+    let copy = Credential::from_storage_bytes(&credential.to_storage_bytes(), &env.config).unwrap();
+    let challenge_44 = issuer.challenge(&caller(), &env.signed(44), NOW).unwrap();
+    let challenge_45 = issuer.challenge(&caller(), &env.signed(45), NOW).unwrap();
+    let p44 = credential
+        .present(&challenge_44)
+        .unwrap()
+        .presentation()
+        .clone();
+    let p45 = copy.present(&challenge_45).unwrap().presentation().clone();
+
+    issuer
+        .top_up(&caller(), &env.signed(44), &p44, NOW)
+        .unwrap();
+    assert!(matches!(
+        issuer.top_up(&caller(), &env.signed(45), &p45, NOW),
+        Err(IssueError::NullifierUsed)
+    ));
+    assert_eq!(issuer.record(&[45; 16]).unwrap(), None);
+}
+
+/// A presentation that reaches the provider after its challenge window is refused with nothing
+/// recorded; the client starts the purchase again and completes it.
+#[test]
+fn a_late_presentation_is_refused_and_a_restarted_purchase_completes() {
+    let env = Env::new("late");
+    env.confirm(46);
+    let issuer = env.issuer();
+    let client = env.client();
+    let signed = env.signed(46);
+    // Challenge in the last second of a window, presented 31 s later.
+    let presentation = env.presented(&issuer, &client, 46, NOW + 29);
+    assert!(matches!(
+        issuer.top_up(&caller(), &signed, &presentation, NOW + 60),
+        Err(IssueError::Moderator(_))
+    ));
+    assert_eq!(issuer.record(&[46; 16]).unwrap(), None);
+    assert_eq!(
+        std::fs::read_dir(env.provider_dir.join("records"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    let request = client.restart(&[46; 16], &env.config).unwrap();
+    let record = client.record(&[46; 16]).unwrap().unwrap();
+    assert_eq!(
+        (record.stage, record.retired.len()),
+        (ClientStage::Issuing, 1)
+    );
+    let response = issuer
+        .issue(&caller(), &signed, &request, NOW + 60)
+        .unwrap();
+    client
+        .finish_issuance(&[46; 16], &response, &env.config)
+        .unwrap();
+    let challenge = issuer.challenge(&caller(), &signed, NOW + 60).unwrap();
+    let presentation = client.present(&[46; 16], &challenge, &env.config).unwrap();
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW + 61)
+        .unwrap();
+    assert_eq!(
+        client
+            .finish(&[46; 16], &update, &env.config)
+            .unwrap()
+            .balance(),
+        CREDITS
+    );
+    assert!(client
+        .record(&[46; 16])
+        .unwrap()
+        .unwrap()
+        .retired
+        .is_empty());
+}
+
+/// The client restarted although the provider had taken its presentation (the answer was
+/// lost): the new attempt is refused, the retired presentation still gets the stored answer,
+/// and finish completes the purchase from it.
+#[test]
+fn a_retired_presentation_still_completes_the_purchase() {
+    let env = Env::new("retired");
+    env.confirm(47);
+    let issuer = env.issuer();
+    let client = env.client();
+    let signed = env.signed(47);
+    let presentation = env.presented(&issuer, &client, 47, NOW);
+    issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
+        .unwrap();
+
+    let request = client.restart(&[47; 16], &env.config).unwrap();
+    assert!(matches!(
+        issuer.issue(&caller(), &signed, &request, NOW),
+        Err(IssueError::AlreadyToppedUp)
+    ));
+    let retired = client
+        .retired_presentations(&[47; 16], &env.config)
+        .unwrap();
+    assert_eq!(retired, vec![presentation]);
+    let update = issuer
+        .top_up(&caller(), &signed, &retired[0], NOW + 600)
+        .unwrap();
+    assert_eq!(
+        client
+            .finish(&[47; 16], &update, &env.config)
+            .unwrap()
+            .balance(),
+        CREDITS
+    );
+    assert_eq!(
+        client.record(&[47; 16]).unwrap().unwrap().stage,
+        ClientStage::Complete
     );
 }
 
@@ -785,27 +1007,26 @@ fn invoices_that_name_another_moderator_issuer_client_or_terms_are_refused() {
     env.confirm(41);
     let issuer = env.issuer();
     let client = env.client();
-    let challenge = issuer.challenge(NOW).unwrap();
-    let request = env.other_request();
+    let (request, _) = env.config.request_credential().unwrap();
     let other_config = moderator_from(&OTHER_MODERATOR_SECRET)
         .configuration()
         .clone();
-    let other_context = PqModerator::from_secret_bytes(
-        &MODERATOR_SECRET,
-        endpoint(),
-        b"another context".to_vec(),
-        PqEndorsementPolicy::NotRequired,
-    )
-    .unwrap()
-    .configuration()
-    .clone();
+    let other_context =
+        moderator_from_secret(&MODERATOR_SECRET, &endpoint(), b"another context".to_vec())
+            .unwrap()
+            .configuration()
+            .clone();
 
     let both = |inv: Vec<u8>, expect: &dyn Fn(&MappingError) -> bool| {
-        match issuer.handle(&caller(), &inv, &request, NOW) {
+        match issuer.issue(&caller(), &inv, &request, NOW) {
             Err(IssueError::Invoice(e)) => assert!(expect(&e), "provider: {e}"),
             other => panic!("provider: {other:?}"),
         }
-        match client.begin(&inv, &env.config, &challenge) {
+        match issuer.challenge(&caller(), &inv, NOW) {
+            Err(IssueError::Invoice(e)) => assert!(expect(&e), "challenge: {e}"),
+            other => panic!("challenge: {:?}", other.map(|_| ())),
+        }
+        match client.begin(&inv, &env.config) {
             Err(ClientError::Invoice(e)) => assert!(expect(&e), "client: {e}"),
             other => panic!("client: {:?}", other.map(|_| ())),
         }
@@ -840,13 +1061,43 @@ fn invoices_that_name_another_moderator_issuer_client_or_terms_are_refused() {
     let mut someone_else = invoice(41, CREDITS, &env.config);
     someone_else.client_node_id = [0xee; 32];
     assert!(matches!(
-        client.begin(&sign(&someone_else), &env.config, &challenge),
+        client.begin(&sign(&someone_else), &env.config),
         Err(ClientError::Invoice(MappingError::Field {
             field: "client_node_id"
         }))
     ));
     assert_eq!(issuer.record(&[41; 16]).unwrap(), None);
     assert_eq!(client.record(&[41; 16]).unwrap(), None);
+}
+
+/// Moderators this prototype does not run are refused on both sides.
+#[test]
+fn a_moderator_with_a_non_zero_balance_is_refused() {
+    let env = Env::new("non-zero");
+    let paying = Moderator::from_secret(
+        &MODERATOR_SECRET,
+        endpoint().as_str(),
+        CONTEXT.to_vec(),
+        CREDITS,
+        EndorsementPolicy::NotRequired,
+        RESULT_RETENTION_SECONDS,
+    )
+    .unwrap();
+    let config = paying.configuration().clone();
+    assert!(matches!(
+        CreditIssuer::open(
+            &env.provider_dir,
+            paying,
+            settings(),
+            Arc::clone(&env.payments)
+        ),
+        Err(IssueError::Configuration(_))
+    ));
+    assert!(matches!(
+        env.client()
+            .begin(&sign(&invoice(48, CREDITS, &config)), &config),
+        Err(ClientError::Configuration(_))
+    ));
 }
 
 #[test]
@@ -856,14 +1107,10 @@ fn a_changed_or_missing_moderator_key_is_an_explicit_error() {
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(50);
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
+    let presentation = env.presented(&issuer, &client, 50, NOW);
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     drop(issuer);
 
     // The provider store refuses another key; nothing is answered under it.
@@ -885,12 +1132,12 @@ fn a_changed_or_missing_moderator_key_is_an_explicit_error() {
         .configuration()
         .clone();
     assert!(matches!(
-        client.finish(&[50; 16], &response, &other_config),
+        client.finish(&[50; 16], &update, &other_config),
         Err(ClientError::ModeratorKeyChanged { .. })
     ));
     assert_eq!(
         client
-            .finish(&[50; 16], &response, &env.config)
+            .finish(&[50; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
@@ -905,6 +1152,7 @@ fn a_changed_or_missing_moderator_key_is_an_explicit_error() {
     ));
     assert!(!path.exists());
     let made = create_moderator_key(&path, endpoint(), CONTEXT.to_vec()).unwrap();
+    assert_eq!(made.configuration().initial_balance(), 0);
     assert!(matches!(
         create_moderator_key(&path, endpoint(), CONTEXT.to_vec()),
         Err(KeyFileError::AlreadyExists(_))
@@ -915,7 +1163,7 @@ fn a_changed_or_missing_moderator_key_is_an_explicit_error() {
         made.configuration().key_id()
     );
     let short = dir.join("short.key");
-    std::fs::write(&short, [1u8; 31]).unwrap();
+    std::fs::write(&short, [1u8; ISSUE_KEY_BYTES - 1]).unwrap();
     #[cfg(unix)]
     {
         // Private, so that the length check is the one that answers.
@@ -972,6 +1220,8 @@ fn a_missing_store_is_an_error_and_one_opener_holds_it() {
 
     // A records directory that goes away is reported, not read as "no record". (Moved, not
     // deleted.)
+    env.confirm(1);
+    let presentation = env.other_presentation(&again, 1);
     std::fs::rename(
         env.provider_dir.join("records"),
         env.provider_dir.join("records.moved"),
@@ -981,28 +1231,10 @@ fn a_missing_store_is_an_error_and_one_opener_holds_it() {
         again.record(&[1; 16]),
         Err(IssueError::Store(StoreError::Missing(_)))
     ));
-    env.confirm(1);
     assert!(matches!(
-        again.handle(&caller(), &env.signed(1), &env.other_request(), NOW),
+        again.top_up(&caller(), &env.signed(1), &presentation, NOW),
         Err(IssueError::Store(StoreError::Missing(_)))
     ));
-}
-
-/// Not part of the guarantees: the provider never re-releases a different answer, so this
-/// only records what the probe saw earlier.
-#[test]
-fn the_moderator_answer_is_deterministic_for_one_request_and_key() {
-    let env = Env::new("determinism");
-    let request = env.other_request();
-    let a = moderator_from(&MODERATOR_SECRET)
-        .prepare_issuance(&request, CREDITS, NOW)
-        .unwrap()
-        .into_response();
-    let b = moderator_from(&MODERATOR_SECRET)
-        .prepare_issuance(&request, CREDITS, NOW + 86_400)
-        .unwrap()
-        .into_response();
-    assert_eq!(a.to_bytes(), b.to_bytes());
 }
 
 /// Defence in depth behind the store-level key check and the guac proof: records edited on
@@ -1014,14 +1246,13 @@ fn records_that_disagree_with_the_moderator_or_the_invoice_are_refused() {
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(60);
-    let challenge = issuer.challenge(NOW).unwrap();
-    let request = client
-        .begin(&signed, issuer.configuration(), &challenge)
+    let presentation = env.presented(&issuer, &client, 60, NOW);
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
 
     // A provider record that names another Moderator key.
-    let name = hex::encode([60u8; 16]);
+    let name = record_name(60);
     let provider_record = env
         .provider_dir
         .join("records")
@@ -1030,7 +1261,7 @@ fn records_that_disagree_with_the_moderator_or_the_invoice_are_refused() {
     let key = hex::encode(env.config.key_id());
     std::fs::write(&provider_record, text.replace(&key, &"ab".repeat(32))).unwrap();
     assert!(matches!(
-        issuer.handle(&caller(), &signed, &request, NOW),
+        issuer.top_up(&caller(), &signed, &presentation, NOW),
         Err(IssueError::ModeratorKeyChanged { .. })
     ));
 
@@ -1044,7 +1275,7 @@ fn records_that_disagree_with_the_moderator_or_the_invoice_are_refused() {
     assert_ne!(edited, text);
     std::fs::write(&client_record, edited).unwrap();
     assert!(matches!(
-        client.finish(&[60; 16], &response, &env.config),
+        client.finish(&[60; 16], &update, &env.config),
         Err(ClientError::WrongBalance { expected, got }) if expected == CREDITS + 1 && got == CREDITS
     ));
 }
@@ -1056,33 +1287,43 @@ fn a_caller_the_invoice_does_not_name_is_refused_without_a_record() {
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(70);
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
-        .unwrap();
     let stranger = CallerContext::from_authenticated_transport([0xee; 32]);
-
-    // A paid purchase, a valid request, the wrong caller: refused, nothing recorded.
+    let request = client.begin(&signed, issuer.configuration()).unwrap();
     assert!(matches!(
-        issuer.handle(&stranger, &signed, &request, NOW),
+        issuer.issue(&stranger, &signed, &request, NOW),
+        Err(IssueError::CallerMismatch)
+    ));
+    assert!(matches!(
+        issuer.challenge(&stranger, &signed, NOW),
+        Err(IssueError::CallerMismatch)
+    ));
+    let response = issuer.issue(&caller(), &signed, &request, NOW).unwrap();
+    client
+        .finish_issuance(&[70; 16], &response, &env.config)
+        .unwrap();
+    let challenge = issuer.challenge(&caller(), &signed, NOW).unwrap();
+    let presentation = client.present(&[70; 16], &challenge, &env.config).unwrap();
+
+    // A paid purchase, a valid presentation, the wrong caller: refused, nothing recorded.
+    assert!(matches!(
+        issuer.top_up(&stranger, &signed, &presentation, NOW),
         Err(IssueError::CallerMismatch)
     ));
     assert_eq!(issuer.record(&[70; 16]).unwrap(), None);
 
     // The named client gets it; the stranger still gets nothing, not even the stored answer.
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
+        .unwrap();
     let record = issuer.record(&[70; 16]).unwrap().unwrap();
     assert!(matches!(
-        issuer.handle(&stranger, &signed, &request, NOW),
+        issuer.top_up(&stranger, &signed, &presentation, NOW),
         Err(IssueError::CallerMismatch)
     ));
     assert_eq!(issuer.record(&[70; 16]).unwrap().unwrap(), record);
     assert_eq!(
         client
-            .finish(&[70; 16], &response, &env.config)
+            .finish(&[70; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
@@ -1102,7 +1343,7 @@ fn store_directories_and_files_are_private_to_the_user() {
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(80);
-    let name = hex::encode([80u8; 16]);
+    let name = record_name(80);
 
     // A stale temporary file with wide bits does not pass them on.
     let stale = env
@@ -1111,33 +1352,31 @@ fn store_directories_and_files_are_private_to_the_user() {
         .join(format!("{name}.json.tmp"));
     std::fs::write(&stale, b"stale").unwrap();
     chmod(&stale, 0o644);
-    let challenge = issuer.challenge(NOW).unwrap();
-    let request = client
-        .begin(&signed, issuer.configuration(), &challenge)
+    let presentation = env.presented(&issuer, &client, 80, NOW);
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
     assert_eq!(
         client
-            .finish(&[80; 16], &response, &env.config)
+            .finish(&[80; 16], &update, &env.config)
             .unwrap()
             .balance(),
         CREDITS
     );
     // A save stopped before its rename leaves a private temporary file.
-    let signed_81 = env.signed(81);
     assert!(client
         .begin_with(
-            &signed_81,
+            &env.signed(81),
             issuer.configuration(),
-            &challenge,
             Some(SaveFault::BeforeRename)
         )
         .is_err());
     let left = env
         .client_dir
         .join("records")
-        .join(format!("{}.json.tmp", hex::encode([81u8; 16])));
+        .join(format!("{}.json.tmp", record_name(81)));
 
+    let claim = issuer.record(&[80; 16]).unwrap().unwrap().nullifier;
     for root in [&env.provider_dir, &env.client_dir] {
         assert_eq!(mode(root), 0o700, "{}", root.display());
         assert_eq!(mode(&root.join("records")), 0o700);
@@ -1148,6 +1387,14 @@ fn store_directories_and_files_are_private_to_the_user() {
             0o600
         );
     }
+    assert_eq!(
+        mode(
+            &env.provider_dir
+                .join("records")
+                .join(format!("nullifier-{claim}.json"))
+        ),
+        0o600
+    );
     assert_eq!(mode(&left), 0o600);
     drop(issuer);
     drop(client);
@@ -1222,19 +1469,15 @@ fn a_stored_credential_is_handed_out_only_once_durable() {
     let issuer = env.issuer();
     let client = env.client();
     let signed = env.signed(90);
-    let request = client
-        .begin(
-            &signed,
-            issuer.configuration(),
-            &issuer.challenge(NOW).unwrap(),
-        )
+    let presentation = env.presented(&issuer, &client, 90, NOW);
+    let update = issuer
+        .top_up(&caller(), &signed, &presentation, NOW)
         .unwrap();
-    let response = issuer.handle(&caller(), &signed, &request, NOW).unwrap();
 
     // The rename lands and the directory sync fails: complete on disk, not known durable.
     assert!(is_not_durable(&client.finish_with(
         &[90; 16],
-        &response,
+        &update,
         &env.config,
         Some(SaveFault::AfterRename)
     )));
@@ -1252,7 +1495,7 @@ fn a_stored_credential_is_handed_out_only_once_durable() {
     // The sync fails again: neither a retried finish nor credential hands the credential out.
     assert!(is_not_durable(&client.finish(
         &[90; 16],
-        &response,
+        &update,
         &env.config
     )));
     assert!(is_not_durable(&client.credential(&[90; 16], &env.config)));
@@ -1262,13 +1505,13 @@ fn a_stored_credential_is_handed_out_only_once_durable() {
     assert!(is_not_durable(&client.credential(&[90; 16], &env.config)));
     assert!(is_not_durable(&client.finish(
         &[90; 16],
-        &response,
+        &update,
         &env.config
     )));
 
     // Once the sync succeeds, both hand out the stored credential, and the record is as it was.
     chmod(&records, 0o700);
-    let from_finish = client.finish(&[90; 16], &response, &env.config).unwrap();
+    let from_finish = client.finish(&[90; 16], &update, &env.config).unwrap();
     let from_credential = client.credential(&[90; 16], &env.config).unwrap().unwrap();
     assert_eq!(hex::encode(&*from_finish.to_storage_bytes()), stored);
     assert_eq!(hex::encode(&*from_credential.to_storage_bytes()), stored);
@@ -1508,8 +1751,8 @@ fn creating_a_moderator_key_never_replaces_another_and_one_concurrent_creator_wi
 }
 
 /// Documented behaviour, not a check of the answer: on a complete purchase `finish` does not
-/// look at the answer it is given. An answer to another request, which a pending purchase
-/// refuses, gets the stored credential back and leaves the record untouched.
+/// look at the answer it is given. An answer to another presentation, which a presenting
+/// purchase refuses, gets the stored credential back and leaves the record untouched.
 #[test]
 fn finish_on_a_complete_purchase_returns_the_stored_credential_whatever_the_answer() {
     let env = Env::new("finish-ignores-answer");
@@ -1517,39 +1760,33 @@ fn finish_on_a_complete_purchase_returns_the_stored_credential_whatever_the_answ
     env.confirm(92);
     let issuer = env.issuer();
     let client = env.client();
-    let challenge = issuer.challenge(NOW).unwrap();
-    let (signed_a, signed_b) = (env.signed(91), env.signed(92));
-    let request_a = client
-        .begin(&signed_a, issuer.configuration(), &challenge)
+    let p91 = env.presented(&issuer, &client, 91, NOW);
+    let p92 = env.presented(&issuer, &client, 92, NOW);
+    let answer_91 = issuer
+        .top_up(&caller(), &env.signed(91), &p91, NOW)
         .unwrap();
-    let request_b = client
-        .begin(&signed_b, issuer.configuration(), &challenge)
-        .unwrap();
-    let answer_a = issuer
-        .handle(&caller(), &signed_a, &request_a, NOW)
-        .unwrap();
-    let answer_b = issuer
-        .handle(&caller(), &signed_b, &request_b, NOW)
+    let answer_92 = issuer
+        .top_up(&caller(), &env.signed(92), &p92, NOW)
         .unwrap();
 
-    // While pending, an answer to another request does not finish the purchase.
+    // While presenting, an answer to another presentation does not finish the purchase.
     assert!(matches!(
-        client.finish(&[92; 16], &answer_a, &env.config),
+        client.finish(&[92; 16], &answer_91, &env.config),
         Err(ClientError::Guac(_))
     ));
     assert_eq!(
         client.record(&[92; 16]).unwrap().unwrap().stage,
-        ClientStage::Pending
+        ClientStage::Presenting
     );
 
-    let first = client.finish(&[91; 16], &answer_a, &env.config).unwrap();
+    let first = client.finish(&[91; 16], &answer_91, &env.config).unwrap();
     let path = env
         .client_dir
         .join("records")
-        .join(format!("{}.json", hex::encode([91u8; 16])));
+        .join(format!("{}.json", record_name(91)));
     let on_disk = std::fs::read(&path).unwrap();
     // Complete: the same answer and an unrelated one both get the stored credential.
-    for answer in [&answer_a, &answer_b] {
+    for answer in [&answer_91, &answer_92] {
         let again = client.finish(&[91; 16], answer, &env.config).unwrap();
         assert_eq!(*again.to_storage_bytes(), *first.to_storage_bytes());
         assert_eq!(std::fs::read(&path).unwrap(), on_disk);
@@ -1557,9 +1794,35 @@ fn finish_on_a_complete_purchase_returns_the_stored_credential_whatever_the_answ
     // Purchase 92 still finishes with its own answer.
     assert_eq!(
         client
-            .finish(&[92; 16], &answer_b, &env.config)
+            .finish(&[92; 16], &answer_92, &env.config)
             .unwrap()
             .balance(),
         CREDITS
     );
+}
+
+/// Old stores are refused, not read: version 1 records came from the older guac.
+#[test]
+fn a_version_1_store_is_refused() {
+    let env = Env::new("v1-store");
+    for (dir, role) in [(&env.provider_dir, "provider"), (&env.client_dir, "client")] {
+        let marker = dir.join("store.json");
+        let text = std::fs::read_to_string(&marker).unwrap();
+        let edited = text.replace("\"format\": 2", "\"format\": 1");
+        assert_ne!(edited, text, "{role}");
+        std::fs::write(&marker, edited).unwrap();
+    }
+    assert!(matches!(
+        CreditIssuer::open(
+            &env.provider_dir,
+            moderator_from(&MODERATOR_SECRET),
+            settings(),
+            Arc::clone(&env.payments)
+        ),
+        Err(IssueError::Record { .. })
+    ));
+    assert!(matches!(
+        CreditClient::open(&env.client_dir, client_expected()),
+        Err(ClientError::Record { .. })
+    ));
 }

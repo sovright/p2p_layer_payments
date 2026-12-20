@@ -7,25 +7,35 @@
 //!   [`context_digest`] (32 bytes).
 //!
 //! The client checks it before it builds a request, and the provider checks it before it
-//! issues, each against the [`PqModeratorConfig`] it holds. The signature is the issuer's
-//! Ed25519 invoice signature from `paid-services-types`; nothing new is signed here.
+//! issues or tops up, each against the [`ModeratorConfig`] it holds. The signature is the
+//! issuer's Ed25519 invoice signature from `paid-services-types`; nothing new is signed here.
+//!
+//! The credits reach the client as one top-up of a zero-balance credential, under a
+//! challenge whose binding is [`top_up_binding`]: a presentation made for one purchase does
+//! not verify for another.
 
-use guac::pq::PqModeratorConfig;
+use guac::ModeratorConfig;
 use paid_services_types::codec::{self, Invoice, Network, Terms};
 use sha2::{Digest, Sha256};
 
-/// The versioned service kind of a PQ credit purchase.
-pub const SERVICE_KIND: &str = "mole.pq.credits/1";
+/// The versioned service kind of a PQ credit purchase. Version 2: credits arrive as a top-up
+/// of a zero-balance credential (version 1 issued them at issuance, on the older guac).
+pub const SERVICE_KIND: &str = "mole.pq.credits/2";
 
-const PARAMS_VERSION: u8 = 1;
+const PARAMS_VERSION: u8 = 2;
 const PARAMS_LEN: usize = 1 + 32 + 32;
-const CONTEXT_DOMAIN: &[u8] = b"paid-services-mole/v1/moderator-context";
+const CONTEXT_DOMAIN: &[u8] = b"paid-services-mole/v2/moderator-context";
+const BINDING_DOMAIN: &[u8] = b"paid-services-mole/v2/top-up-binding";
 
-/// SHA-256 over a domain, the Moderator endpoint and its context, each length-prefixed.
-pub fn context_digest(config: &PqModeratorConfig) -> [u8; 32] {
+/// SHA-256 over a domain, the Moderator endpoint and its credential context, each
+/// length-prefixed.
+pub fn context_digest(config: &ModeratorConfig) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(CONTEXT_DOMAIN);
-    for part in [config.endpoint().as_str().as_bytes(), config.context()] {
+    for part in [
+        config.endpoint().as_str().as_bytes(),
+        config.credential_context(),
+    ] {
         h.update((part.len() as u64).to_be_bytes());
         h.update(part);
     }
@@ -33,11 +43,20 @@ pub fn context_digest(config: &PqModeratorConfig) -> [u8; 32] {
 }
 
 /// The `service_params` naming this Moderator.
-pub fn encode_params(config: &PqModeratorConfig) -> Vec<u8> {
+pub fn encode_params(config: &ModeratorConfig) -> Vec<u8> {
     let mut out = Vec::with_capacity(PARAMS_LEN);
     out.push(PARAMS_VERSION);
     out.extend_from_slice(&config.key_id());
     out.extend_from_slice(&context_digest(config));
+    out
+}
+
+/// The challenge binding of a purchase's top-up: a domain and the SHA-256 of the signed
+/// invoice. guac folds it into the challenge's authenticated spend context.
+pub fn top_up_binding(offer: &CreditOffer) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BINDING_DOMAIN.len() + 32);
+    out.extend_from_slice(BINDING_DOMAIN);
+    out.extend_from_slice(&offer.invoice_digest);
     out
 }
 
@@ -68,7 +87,7 @@ pub struct CreditOffer {
     pub invoice_digest: [u8; 32],
 }
 
-/// Why an invoice does not authorise a credential from this Moderator.
+/// Why an invoice does not authorise credits from this Moderator.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum MappingError {
     /// The signature or encoding is bad.
@@ -92,7 +111,7 @@ pub enum MappingError {
 pub fn check_invoice(
     signed: &[u8],
     expected: &Expected,
-    config: &PqModeratorConfig,
+    config: &ModeratorConfig,
 ) -> Result<CreditOffer, MappingError> {
     let key = codec::verification_key(expected.issuer_key)
         .map_err(|e| MappingError::Codec(e.to_string()))?;

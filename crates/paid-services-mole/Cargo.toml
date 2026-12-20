@@ -1,6 +1,6 @@
 [package]
 name = "paid-services-mole"
-description = "Prototype: a mock-confirmed invoice payment authorises one guac post-quantum (VOLE-ACT) credential issuance, with durable records on both sides. Mock payment only."
+description = "Prototype: a mock-confirmed invoice payment authorises one top-up of a zero-balance guac post-quantum (VOLE-ACT) credential, with durable records on both sides. Mock payment only."
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sovright/p2p_layer_payments"
@@ -15,9 +15,10 @@ publish = false
 [workspace]
 
 [dependencies]
-# sovright/guac PR #1 head (branch fix/pq-presentation-binding), not merged. guac pins
-# vole_in_rust to 91585686bb1fb947dd2ee566eb57a0abc873c2db (sovright/vole_in_rust PR #1 head).
-guac = { git = "https://github.com/sovright/guac", rev = "d7d6c8e44c0df0a5c76415c6b3d467137c265cbf" }
+# Upstream cloudflareresearch/guac main (2026-12-18), which uses Moderation-of-unLinkable-
+# Endorsements/vole-mole-rs (pinned there to a231d6a1). VOLE-ACT spends are bound to the
+# challenge digest upstream, so no sovright fork of guac or vole is needed.
+guac = { git = "https://github.com/cloudflareresearch/guac", rev = "e0f26ee06e3183fa54cd77aa6a44b5d4ce10a869" }
 paid-services-types = { path = "../paid-services-types" }
 ed25519-zebra = "4.2"
 hex = "0.4.3"
